@@ -242,6 +242,7 @@ impl TokenVault {
         }
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
+        metadata::init(&env);
         Ok(())
     }
 
@@ -279,11 +280,12 @@ impl TokenVault {
         }
         require_allowed(&env, &token)?;
         token::Client::new(&env, &token).transfer(&admin, &env.current_contract_address(), &amount);
-        let key = DataKey::Reserve(token);
+        let key = DataKey::Reserve(token.clone());
         let reserve = get_i128(&env, &key)
             .checked_add(amount)
             .ok_or(VaultError::Overflow)?;
         set_i128(&env, &key, reserve);
+        diag::reserve(&env, &token, reserve);
         Ok(())
     }
 
@@ -294,6 +296,7 @@ impl TokenVault {
         amount: i128,
     ) -> Result<(), VaultError> {
         user.require_auth();
+        diag::auth(&env, &user);
         guarded(&env, || {
             if amount <= 0 {
                 return Err(VaultError::InvalidAmount);
@@ -337,6 +340,7 @@ impl TokenVault {
         amount: i128,
     ) -> Result<(), VaultError> {
         user.require_auth();
+        diag::auth(&env, &user);
         guarded(&env, || {
             if amount <= 0 {
                 return Err(VaultError::InvalidAmount);
