@@ -39,6 +39,8 @@ pub enum VaultError {
     Overflow = 10,
 }
 
+mod permit;
+
 #[contract]
 pub struct TokenVault;
 
