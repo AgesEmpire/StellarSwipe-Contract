@@ -1,0 +1,74 @@
+use pair_pool::{DataKey, Error, PairPool, PairPoolClient, FEE_TIERS, TTL_EXTEND_TO};
+use soroban_sdk::testutils::storage::{Instance as _, Persistent as _};
+use soroban_sdk::testutils::Address as _;
+use soroban_sdk::token::{StellarAssetClient, TokenClient};
+use soroban_sdk::{Address, Env};
+
+fn token(env: &Env, admin: &Address, user: &Address) -> Address {
+    let id = env.register_stellar_asset_contract_v2(admin.clone()).address();
+    StellarAssetClient::new(env, &id).mint(user, &1_000_000);
+    id
+}
+
+fn setup<'a>(fee: u32) -> (Env, PairPoolClient<'a>, Address, Address, Address) {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+    let a = token(&env, &admin, &user);
+    let b = token(&env, &admin, &user);
+    let id = env.register(PairPool, (admin, a.clone(), b.clone(), fee));
+    let pool = PairPoolClient::new(&env, &id);
+    (env, pool, user, a, b)
+}
+
+#[test]
+fn ratio_is_enforced_and_excess_is_not_taken() {
+    let (_env, pool, user, _a, _b) = setup(30);
+    pool.add_liquidity(&user, &10_000, &20_000);
+    assert_eq!(
+        pool.try_add_liquidity(&user, &1_000, &3_000),
+        Err(Ok(Error::RatioOutOfTolerance))
+    );
+    let (used_a, used_b, _) = pool.add_liquidity(&user, &1_000, &2_000);
+    assert_eq!((used_a, used_b), (1_000, 2_000));
+    let (used_a, used_b, _) = pool.add_liquidity(&user, &1_000, &2_010);
+    assert_eq!((used_a, used_b), (1_000, 2_000));
+}
+
+#[test]
+fn every_fee_tier_charges_its_own_fee() {
+    let mut previous = i128::MAX;
+    for fee in FEE_TIERS {
+        let (_env, pool, user, a, _b) = setup(fee);
+        assert_eq!(pool.fee_bps(), fee);
+        pool.add_liquidity(&user, &100_000, &100_000);
+        let out = pool.swap(&user, &a, &10_000, &0);
+        assert!(out < previous);
+        previous = out;
+    }
+}
+
+#[test]
+fn only_surplus_tokens_can_be_recovered() {
+    let (env, pool, user, a, _b) = setup(30);
+    pool.add_liquidity(&user, &10_000, &10_000);
+    assert_eq!(
+        pool.try_recover_token(&a, &1, &user),
+        Err(Ok(Error::ReservedForPool))
+    );
+    TokenClient::new(&env, &a).transfer(&user, &pool.address, &500);
+    pool.recover_token(&a, &500, &user);
+    assert_eq!(pool.reserves().a, 10_000);
+}
+
+#[test]
+fn ttls_are_extended() {
+    let (env, pool, user, _a, _b) = setup(30);
+    pool.add_liquidity(&user, &10_000, &10_000);
+    env.as_contract(&pool.address, || {
+        assert_eq!(env.storage().instance().get_ttl(), TTL_EXTEND_TO);
+        let key = DataKey::Shares(user.clone());
+        assert_eq!(env.storage().persistent().get_ttl(&key), TTL_EXTEND_TO);
+    });
+}
