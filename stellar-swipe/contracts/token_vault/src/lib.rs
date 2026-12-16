@@ -69,6 +69,8 @@ pub struct SwapParams {
     pub min_out: i128,
 }
 
+mod permit;
+
 #[contract]
 pub struct TokenVault;
 
