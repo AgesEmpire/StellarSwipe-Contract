@@ -39,6 +39,10 @@ pub enum VaultError {
     Overflow = 10,
 }
 
+mod diag;
+mod metadata;
+pub use metadata::ContractMeta;
+
 #[contract]
 pub struct TokenVault;
 
@@ -85,6 +89,7 @@ impl TokenVault {
             return Err(VaultError::AlreadyInitialized);
         }
         env.storage().instance().set(&DataKey::Admin, &admin);
+        metadata::init(&env);
         Ok(())
     }
 
@@ -127,6 +132,7 @@ impl TokenVault {
             .checked_add(amount)
             .ok_or(VaultError::Overflow)?;
         set_i128(&env, &key, reserve);
+        diag::reserve(&env, &token, reserve);
         Ok(())
     }
 
@@ -137,6 +143,7 @@ impl TokenVault {
         amount: i128,
     ) -> Result<(), VaultError> {
         user.require_auth();
+        diag::auth(&env, &user);
         guarded(&env, || {
             if amount <= 0 {
                 return Err(VaultError::InvalidAmount);
@@ -167,6 +174,7 @@ impl TokenVault {
         min_out: i128,
     ) -> Result<i128, VaultError> {
         user.require_auth();
+        diag::auth(&env, &user);
         guarded(&env, || {
             if amount_in <= 0 || min_out < 0 {
                 return Err(VaultError::InvalidAmount);
@@ -213,6 +221,9 @@ impl TokenVault {
             set_i128(&env, &to_key, to_balance);
             set_i128(&env, &reserve_in_key, new_reserve_in);
             set_i128(&env, &reserve_out_key, reserve_out - amount_out);
+            diag::pricing(&env, amount_in, amount_out);
+            diag::reserve(&env, &from_token, new_reserve_in);
+            diag::reserve(&env, &to_token, reserve_out - amount_out);
             Ok(amount_out)
         })
     }
@@ -226,6 +237,7 @@ impl TokenVault {
         amount: i128,
     ) -> Result<(), VaultError> {
         user.require_auth();
+        diag::auth(&env, &user);
         guarded(&env, || {
             if amount <= 0 {
                 return Err(VaultError::InvalidAmount);
