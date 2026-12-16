@@ -37,7 +37,10 @@ pub enum VaultError {
     IdenticalTokens = 8,
     ReentrancyGuard = 9,
     Overflow = 10,
+    InvalidWasmHash = 11,
 }
+
+mod admin_ext;
 
 #[contract]
 pub struct TokenVault;

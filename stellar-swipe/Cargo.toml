@@ -1,21 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
-  "contracts/common",
-  "contracts/signal_registry",
-  "contracts/auto_trade",
-  "contracts/trade_executor",
-  "contracts/governance",
-  "contracts/oracle",
-  "contracts/stake_vault",
-  "contracts/shared",
-  "contracts/fee_collector",
-  "contracts/user_portfolio",
-  "contracts/analytics",
-  "contracts/integration_tests",
-  "contracts/bridge",
-  "contracts/stake_vault_kani",
-  "contracts/token_vault",
+  "contracts/*",
 ]
 
 [workspace.dependencies]
