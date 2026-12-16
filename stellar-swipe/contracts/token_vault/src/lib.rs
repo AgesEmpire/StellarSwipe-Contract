@@ -13,32 +13,50 @@
 
 use soroban_sdk::{contract, contracterror, contractimpl, contracttype, token, Address, Env};
 
+/// Storage keys.
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
+    /// Administrator address.
     Admin,
+    /// Reentrancy lock flag.
     Locked,
+    /// Whether a token is allowlisted.
     AllowedToken(Address),
+    /// A user's vault balance, keyed by `(user, token)`.
     Balance(Address, Address),
+    /// Swap reserve of a token.
     Reserve(Address),
 }
 
+/// Reasons a vault call can fail.
 #[contracterror]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum VaultError {
+    /// `initialize` was already called.
     AlreadyInitialized = 1,
+    /// The vault has no admin yet.
     NotInitialized = 2,
+    /// An amount is zero or negative.
     InvalidAmount = 3,
+    /// The token is not allowlisted.
     TokenNotAllowed = 4,
+    /// The user's vault balance is too small.
     InsufficientBalance = 5,
+    /// The reserves cannot fill the swap.
     InsufficientLiquidity = 6,
+    /// The output is below `min_out`.
     SlippageExceeded = 7,
+    /// Both sides of a swap are the same token.
     IdenticalTokens = 8,
+    /// A guarded function was re-entered.
     ReentrancyGuard = 9,
+    /// Arithmetic overflowed.
     Overflow = 10,
 }
 
+/// The token vault contract.
 #[contract]
 pub struct TokenVault;
 
@@ -80,6 +98,10 @@ fn set_i128(env: &Env, key: &DataKey, value: i128) {
 
 #[contractimpl]
 impl TokenVault {
+    /// Set the administrator. Can only be called once.
+    ///
+    /// # Errors
+    /// [`VaultError::AlreadyInitialized`] on a second call.
     pub fn initialize(env: Env, admin: Address) -> Result<(), VaultError> {
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(VaultError::AlreadyInitialized);
@@ -106,6 +128,7 @@ impl TokenVault {
         Ok(())
     }
 
+    /// Whether `token` is allowlisted.
     pub fn is_token_allowed(env: Env, token: Address) -> bool {
         env.storage()
             .persistent()
@@ -130,6 +153,16 @@ impl TokenVault {
         Ok(())
     }
 
+    /// Move `amount` of `token` from `user` into their vault balance.
+    ///
+    /// # Errors
+    /// [`VaultError::InvalidAmount`], [`VaultError::TokenNotAllowed`],
+    /// [`VaultError::ReentrancyGuard`] or [`VaultError::Overflow`].
+    ///
+    /// # Example
+    /// ```ignore
+    /// vault.deposit(&user, &token, &1_000);
+    /// ```
     pub fn deposit(
         env: Env,
         user: Address,
@@ -245,14 +278,17 @@ impl TokenVault {
         })
     }
 
+    /// Vault balance of `user` in `token`.
     pub fn balance(env: Env, user: Address, token: Address) -> i128 {
         get_i128(&env, &DataKey::Balance(user, token))
     }
 
+    /// Swap reserve held for `token`.
     pub fn reserve(env: Env, token: Address) -> i128 {
         get_i128(&env, &DataKey::Reserve(token))
     }
 
+    /// Whether the reentrancy lock is held.
     pub fn is_locked(env: Env) -> bool {
         env.storage()
             .instance()

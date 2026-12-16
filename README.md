@@ -85,3 +85,7 @@
 
 <!-- handsoff-issue-1523 -->
 - #1523: Add Contract Upgrade Mechanism via Soroban WASM Hash
+
+## WASM size
+
+The release profile in `stellar-swipe/Cargo.toml` uses `opt-level = "z"`, `lto = true`, `codegen-units = 1` and strips symbols. Measure sizes with `stellar-swipe/scripts/wasm_size_report.sh`, optionally passing an earlier report to compare.
