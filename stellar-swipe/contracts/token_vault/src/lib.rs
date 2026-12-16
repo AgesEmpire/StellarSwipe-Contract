@@ -11,7 +11,7 @@
 //! Swaps are priced with a constant-product curve against admin-funded
 //! reserves, and settle against users' internal vault balances.
 
-use soroban_sdk::{contract, contracterror, contractimpl, contracttype, token, Address, Env};
+use soroban_sdk::{contract, contractclient, contracterror, contractimpl, contracttype, token, Address, Env, Vec};
 
 #[contracttype]
 #[derive(Clone)]
@@ -21,6 +21,11 @@ pub enum DataKey {
     AllowedToken(Address),
     Balance(Address, Address),
     Reserve(Address),
+    /// Sum of all users' vault balances of a token.
+    TotalDeposits(Address),
+    MaxPriceImpactBps,
+    Oracle,
+    MaxOracleDeviationBps,
 }
 
 #[contracterror]
@@ -37,10 +42,34 @@ pub enum VaultError {
     IdenticalTokens = 8,
     ReentrancyGuard = 9,
     Overflow = 10,
-    InvalidWasmHash = 11,
+    PriceImpactTooHigh = 11,
+    OracleDeviation = 12,
+    InvalidConfig = 13,
+    BatchTooLarge = 14,
 }
 
-mod admin_ext;
+const BPS: i128 = 10_000;
+/// Most swaps accepted by one `batch_swap` call.
+pub const MAX_BATCH: u32 = 10;
+
+/// External price feed used to sanity-check swap prices.
+#[contractclient(name = "OracleClient")]
+pub trait PriceOracle {
+    /// Price of one unit of `token` in a quote asset common to all tokens.
+    fn get_reference_price(env: Env, token: Address) -> i128;
+}
+
+/// One leg of a `batch_swap`.
+#[contracttype]
+#[derive(Clone)]
+pub struct SwapParams {
+    pub from_token: Address,
+    pub to_token: Address,
+    pub amount_in: i128,
+    pub min_out: i128,
+}
+
+mod permit;
 
 #[contract]
 pub struct TokenVault;
@@ -58,6 +87,58 @@ fn require_allowed(env: &Env, token: &Address) -> Result<(), VaultError> {
     } else {
         Err(VaultError::TokenNotAllowed)
     }
+}
+
+fn add_deposits(env: &Env, token: &Address, delta: i128) -> Result<(), VaultError> {
+    let key = DataKey::TotalDeposits(token.clone());
+    let total = get_i128(env, &key)
+        .checked_add(delta)
+        .ok_or(VaultError::Overflow)?;
+    set_i128(env, &key, total);
+    Ok(())
+}
+
+/// `None` when no oracle is set, the call fails, or the price is unusable, so
+/// swaps fall back to the pool price.
+fn reference_price(env: &Env, token: &Address) -> Option<i128> {
+    let oracle: Address = env.storage().instance().get(&DataKey::Oracle)?;
+    match OracleClient::new(env, &oracle).try_get_reference_price(token) {
+        Ok(Ok(price)) if price > 0 => Some(price),
+        _ => None,
+    }
+}
+
+/// Rejects a swap paying out too little compared with the oracle price.
+fn check_oracle(
+    env: &Env,
+    from_token: &Address,
+    to_token: &Address,
+    amount_in: i128,
+    amount_out: i128,
+) -> Result<(), VaultError> {
+    let (Some(price_in), Some(price_out)) = (
+        reference_price(env, from_token),
+        reference_price(env, to_token),
+    ) else {
+        return Ok(());
+    };
+    let max: u32 = env
+        .storage()
+        .instance()
+        .get(&DataKey::MaxOracleDeviationBps)
+        .unwrap_or(10_000);
+    let expected = amount_in
+        .checked_mul(price_in)
+        .ok_or(VaultError::Overflow)?
+        / price_out;
+    let floor = expected
+        .checked_mul(BPS - i128::from(max))
+        .ok_or(VaultError::Overflow)?
+        / BPS;
+    if amount_out < floor {
+        return Err(VaultError::OracleDeviation);
+    }
+    Ok(())
 }
 
 /// Runs `f` while holding the reentrancy lock: the flag is set before `f`
@@ -81,12 +162,85 @@ fn set_i128(env: &Env, key: &DataKey, value: i128) {
     env.storage().persistent().set(key, &value);
 }
 
+/// Constant-product swap of `user`'s vault balance. Callers handle auth and
+/// the reentrancy lock.
+fn do_swap(
+    env: &Env,
+    user: &Address,
+    from_token: &Address,
+    to_token: &Address,
+    amount_in: i128,
+    min_out: i128,
+) -> Result<i128, VaultError> {
+    if amount_in <= 0 || min_out < 0 {
+        return Err(VaultError::InvalidAmount);
+    }
+    if from_token == to_token {
+        return Err(VaultError::IdenticalTokens);
+    }
+    require_allowed(env, from_token)?;
+    require_allowed(env, to_token)?;
+
+    let from_key = DataKey::Balance(user.clone(), from_token.clone());
+    let from_balance = get_i128(env, &from_key);
+    if from_balance < amount_in {
+        return Err(VaultError::InsufficientBalance);
+    }
+
+    let reserve_in_key = DataKey::Reserve(from_token.clone());
+    let reserve_out_key = DataKey::Reserve(to_token.clone());
+    let reserve_in = get_i128(env, &reserve_in_key);
+    let reserve_out = get_i128(env, &reserve_out_key);
+    if reserve_in <= 0 || reserve_out <= 0 {
+        return Err(VaultError::InsufficientLiquidity);
+    }
+
+    let new_reserve_in = reserve_in
+        .checked_add(amount_in)
+        .ok_or(VaultError::Overflow)?;
+    let amount_out = reserve_out
+        .checked_mul(amount_in)
+        .ok_or(VaultError::Overflow)?
+        / new_reserve_in;
+    if amount_out <= 0 {
+        return Err(VaultError::InsufficientLiquidity);
+    }
+    if amount_out < min_out {
+        return Err(VaultError::SlippageExceeded);
+    }
+    // Constant-product price impact is amount_in / (reserve_in + amount_in).
+    if let Some(max) = env
+        .storage()
+        .instance()
+        .get::<_, u32>(&DataKey::MaxPriceImpactBps)
+    {
+        let impact = amount_in.checked_mul(BPS).ok_or(VaultError::Overflow)? / new_reserve_in;
+        if impact > i128::from(max) {
+            return Err(VaultError::PriceImpactTooHigh);
+        }
+    }
+    check_oracle(env, from_token, to_token, amount_in, amount_out)?;
+
+    let to_key = DataKey::Balance(user.clone(), to_token.clone());
+    let to_balance = get_i128(env, &to_key)
+        .checked_add(amount_out)
+        .ok_or(VaultError::Overflow)?;
+    set_i128(env, &from_key, from_balance - amount_in);
+    set_i128(env, &to_key, to_balance);
+    set_i128(env, &reserve_in_key, new_reserve_in);
+    set_i128(env, &reserve_out_key, reserve_out - amount_out);
+    add_deposits(env, from_token, -amount_in)?;
+    add_deposits(env, to_token, amount_out)?;
+    Ok(amount_out)
+}
+
 #[contractimpl]
 impl TokenVault {
     pub fn initialize(env: Env, admin: Address) -> Result<(), VaultError> {
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(VaultError::AlreadyInitialized);
         }
+        admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
         Ok(())
     }
@@ -155,6 +309,7 @@ impl TokenVault {
                 .checked_add(amount)
                 .ok_or(VaultError::Overflow)?;
             set_i128(&env, &key, balance);
+            add_deposits(&env, &token, amount)?;
             Ok(())
         })
     }
@@ -170,54 +325,7 @@ impl TokenVault {
         min_out: i128,
     ) -> Result<i128, VaultError> {
         user.require_auth();
-        guarded(&env, || {
-            if amount_in <= 0 || min_out < 0 {
-                return Err(VaultError::InvalidAmount);
-            }
-            if from_token == to_token {
-                return Err(VaultError::IdenticalTokens);
-            }
-            require_allowed(&env, &from_token)?;
-            require_allowed(&env, &to_token)?;
-
-            let from_key = DataKey::Balance(user.clone(), from_token.clone());
-            let from_balance = get_i128(&env, &from_key);
-            if from_balance < amount_in {
-                return Err(VaultError::InsufficientBalance);
-            }
-
-            let reserve_in_key = DataKey::Reserve(from_token.clone());
-            let reserve_out_key = DataKey::Reserve(to_token.clone());
-            let reserve_in = get_i128(&env, &reserve_in_key);
-            let reserve_out = get_i128(&env, &reserve_out_key);
-            if reserve_in <= 0 || reserve_out <= 0 {
-                return Err(VaultError::InsufficientLiquidity);
-            }
-
-            let new_reserve_in = reserve_in
-                .checked_add(amount_in)
-                .ok_or(VaultError::Overflow)?;
-            let amount_out = reserve_out
-                .checked_mul(amount_in)
-                .ok_or(VaultError::Overflow)?
-                / new_reserve_in;
-            if amount_out <= 0 {
-                return Err(VaultError::InsufficientLiquidity);
-            }
-            if amount_out < min_out {
-                return Err(VaultError::SlippageExceeded);
-            }
-
-            let to_key = DataKey::Balance(user.clone(), to_token.clone());
-            let to_balance = get_i128(&env, &to_key)
-                .checked_add(amount_out)
-                .ok_or(VaultError::Overflow)?;
-            set_i128(&env, &from_key, from_balance - amount_in);
-            set_i128(&env, &to_key, to_balance);
-            set_i128(&env, &reserve_in_key, new_reserve_in);
-            set_i128(&env, &reserve_out_key, reserve_out - amount_out);
-            Ok(amount_out)
-        })
+        guarded(&env, || do_swap(&env, &user, &from_token, &to_token, amount_in, min_out))
     }
 
     /// Withdraw `amount` of `token` from the caller's vault balance. Not
@@ -239,12 +347,78 @@ impl TokenVault {
                 return Err(VaultError::InsufficientBalance);
             }
             set_i128(&env, &key, balance - amount);
+            add_deposits(&env, &token, -amount)?;
             token::Client::new(&env, &token).transfer(
                 &env.current_contract_address(),
                 &user,
                 &amount,
             );
             Ok(())
+        })
+    }
+
+    /// Admin: cap the price impact of a single swap, in basis points.
+    pub fn set_max_price_impact(env: Env, max_bps: u32) -> Result<(), VaultError> {
+        admin(&env)?.require_auth();
+        if max_bps == 0 || max_bps > 10_000 {
+            return Err(VaultError::InvalidConfig);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxPriceImpactBps, &max_bps);
+        Ok(())
+    }
+
+    /// Admin: set the reference oracle and the allowed shortfall against it.
+    pub fn set_oracle(env: Env, oracle: Address, max_deviation_bps: u32) -> Result<(), VaultError> {
+        admin(&env)?.require_auth();
+        if max_deviation_bps > 10_000 {
+            return Err(VaultError::InvalidConfig);
+        }
+        env.storage().instance().set(&DataKey::Oracle, &oracle);
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxOracleDeviationBps, &max_deviation_bps);
+        Ok(())
+    }
+
+    /// Run several swaps atomically: any failure reverts all of them.
+    pub fn batch_swap(
+        env: Env,
+        user: Address,
+        swaps: Vec<SwapParams>,
+    ) -> Result<Vec<i128>, VaultError> {
+        user.require_auth();
+        if swaps.len() > MAX_BATCH {
+            return Err(VaultError::BatchTooLarge);
+        }
+        guarded(&env, || {
+            let mut outputs = Vec::new(&env);
+            for s in swaps.iter() {
+                outputs.push_back(do_swap(
+                    &env,
+                    &user,
+                    &s.from_token,
+                    &s.to_token,
+                    s.amount_in,
+                    s.min_out,
+                )?);
+            }
+            Ok(outputs)
+        })
+    }
+
+    /// Set the stored reserve to the tokens held beyond users' balances, which
+    /// absorbs direct transfers. Swaps only ever read the stored reserve.
+    pub fn sync(env: Env, token: Address) -> Result<i128, VaultError> {
+        require_allowed(&env, &token)?;
+        guarded(&env, || {
+            let held = token::Client::new(&env, &token).balance(&env.current_contract_address());
+            let reserve = held
+                .checked_sub(get_i128(&env, &DataKey::TotalDeposits(token.clone())))
+                .ok_or(VaultError::Overflow)?;
+            set_i128(&env, &DataKey::Reserve(token.clone()), reserve);
+            Ok(reserve)
         })
     }
 
