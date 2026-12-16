@@ -127,7 +127,7 @@ impl TokenVault {
         }
         require_allowed(&env, &token)?;
         token::Client::new(&env, &token).transfer(&admin, &env.current_contract_address(), &amount);
-        let key = DataKey::Reserve(token);
+        let key = DataKey::Reserve(token.clone());
         let reserve = get_i128(&env, &key)
             .checked_add(amount)
             .ok_or(VaultError::Overflow)?;
