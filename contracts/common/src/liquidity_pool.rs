@@ -79,6 +79,8 @@ pub struct LiquidityPool {
     pub rebalance_threshold_bps: u32,
     /// Issue #1561: temporary fee boost in bps when imbalanced.
     pub rebalance_fee_boost_bps: u32,
+    /// Issue #1560: whitelist mode enabled flag.
+    pub whitelist_enabled: bool,
 }
 
 impl LiquidityPool {
@@ -124,6 +126,11 @@ impl LiquidityPool {
         };
         let deviation_bps = ((max_res - min_res) * 10_000) / max_res;
         (deviation_bps as u32) > self.rebalance_threshold_bps
+    }
+
+    /// Issue #1560: enable/disable whitelist-gated mode.
+    pub fn set_whitelist_mode(&mut self, enabled: bool) {
+        self.whitelist_enabled = enabled;
     }
 }
 
