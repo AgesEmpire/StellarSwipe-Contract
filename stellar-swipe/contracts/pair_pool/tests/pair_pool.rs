@@ -89,3 +89,29 @@ fn sync_updates_reserves_after_direct_transfer() {
     assert_eq!(pool.reserves().a, 10_500);
     assert_eq!(pool.reserves().b, 10_200);
 }
+
+#[test]
+fn swap_exact_out_delivers_exact_amount_and_enforces_max_input() {
+    let (env, pool, user, a, b) = setup(30);
+    pool.add_liquidity(&user, &100_000, &100_000);
+
+    let out_before = TokenClient::new(&env, &b).balance(&user);
+    let in_before = TokenClient::new(&env, &a).balance(&user);
+
+    // Request exactly 1_000 token_b out.
+    let amount_in = pool.swap_exact_out(&user, &a, &b, &1_000, &2_000);
+
+    let out_after = TokenClient::new(&env, &b).balance(&user);
+    let in_after = TokenClient::new(&env, &a).balance(&user);
+
+    assert_eq!(out_after - out_before, 1_000);
+    assert_eq!(in_before - in_after, amount_in);
+    assert!(amount_in > 1_000); // fee + slippage means input > output in balanced pool
+    assert!(amount_in <= 2_000);
+
+    // max_amount_in too low should revert.
+    assert_eq!(
+        pool.try_swap_exact_out(&user, &a, &b, &1_000, &1),
+        Err(Ok(Error::SlippageExceeded))
+    );
+}

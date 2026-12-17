@@ -67,6 +67,16 @@ fn mul_div(x: i128, y: i128, d: i128) -> Result<i128, Error> {
         .ok_or(Error::Overflow)
 }
 
+fn mul_div_ceil(x: i128, y: i128, d: i128) -> Result<i128, Error> {
+    let num = x.checked_mul(y).ok_or(Error::Overflow)?;
+    let floor = num.checked_div(d).ok_or(Error::Overflow)?;
+    if num % d == 0 {
+        Ok(floor)
+    } else {
+        floor.checked_add(1).ok_or(Error::Overflow)
+    }
+}
+
 fn isqrt(n: i128) -> i128 {
     if n < 2 {
         return n;
@@ -277,6 +287,62 @@ impl PairPool {
         }
         env.storage().instance().set(&DataKey::Reserves, &reserves);
         Ok(out)
+    }
+
+    /// Buy an exact output amount, paying at most `max_amount_in`.
+    /// Returns the actual input amount charged.
+    pub fn swap_exact_out(
+        env: Env,
+        user: Address,
+        token_in: Address,
+        token_out: Address,
+        amount_out: i128,
+        max_amount_in: i128,
+    ) -> Result<i128, Error> {
+        user.require_auth();
+        let (config, mut reserves) = load(&env)?;
+        let a_in = token_in == config.token_a;
+        if !a_in && token_in != config.token_b {
+            return Err(Error::UnknownToken);
+        }
+        let expected_out = if a_in {
+            config.token_b.clone()
+        } else {
+            config.token_a.clone()
+        };
+        if token_out != expected_out {
+            return Err(Error::UnknownToken);
+        }
+        if amount_out <= 0 || max_amount_in <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        let (reserve_in, reserve_out) = if a_in {
+            (reserves.a, reserves.b)
+        } else {
+            (reserves.b, reserves.a)
+        };
+        if reserve_in <= 0 || reserve_out <= 0 || amount_out >= reserve_out {
+            return Err(Error::InsufficientLiquidity);
+        }
+        let denom = reserve_out - amount_out;
+        let net_in = mul_div_ceil(reserve_in, amount_out, denom)?;
+        let fee_denom = BPS - i128::from(config.fee_bps);
+        let amount_in = mul_div_ceil(net_in, BPS, fee_denom)?;
+        if amount_in <= 0 || amount_in > max_amount_in {
+            return Err(Error::SlippageExceeded);
+        }
+        pull(&env, &token_in, &user, amount_in);
+        push(&env, &expected_out, &user, amount_out);
+        let new_in = reserve_in.checked_add(amount_in).ok_or(Error::Overflow)?;
+        if a_in {
+            reserves.a = new_in;
+            reserves.b = reserve_out - amount_out;
+        } else {
+            reserves.b = new_in;
+            reserves.a = reserve_out - amount_out;
+        }
+        env.storage().instance().set(&DataKey::Reserves, &reserves);
+        Ok(amount_in)
     }
 
     /// Sync stored reserves to actual token balances held by the contract.
