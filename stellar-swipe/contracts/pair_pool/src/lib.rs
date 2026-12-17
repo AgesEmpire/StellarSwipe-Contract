@@ -81,6 +81,13 @@ pub struct Reserves {
 }
 
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Quote {
+    pub output: i128,
+    pub price_impact_bps: i128,
+}
+
+#[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
     Config,
@@ -305,6 +312,53 @@ impl PairPool {
         }
         env.storage().instance().set(&DataKey::Reserves, &reserves);
         Ok(out)
+    }
+
+    /// Read-only quote for a swap. Returns expected output and price impact (bps).
+    /// No state changes; accounts for the pool's configured fee tier.
+    pub fn quote(
+        env: Env,
+        token_in: Address,
+        amount_in: i128,
+        token_out: Address,
+    ) -> Result<Quote, Error> {
+        let (config, reserves) = load(&env)?;
+        let a_in = token_in == config.token_a;
+        if !a_in && token_in != config.token_b {
+            return Err(Error::UnknownToken);
+        }
+        let expected_out_token = if a_in {
+            config.token_b.clone()
+        } else {
+            config.token_a.clone()
+        };
+        if token_out != expected_out_token {
+            return Err(Error::UnknownToken);
+        }
+        if amount_in <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        let (reserve_in, reserve_out) = if a_in {
+            (reserves.a, reserves.b)
+        } else {
+            (reserves.b, reserves.a)
+        };
+        if reserve_in <= 0 || reserve_out <= 0 {
+            return Err(Error::InsufficientLiquidity);
+        }
+        let net = mul_div(amount_in, BPS - i128::from(config.fee_bps), BPS)?;
+        let out = mul_div(reserve_out, net, reserve_in + net)?;
+        // Price impact in bps vs mid-price output (fee + slippage).
+        let ideal_out = mul_div(amount_in, reserve_out, reserve_in)?;
+        let price_impact_bps = if ideal_out <= 0 {
+            0
+        } else {
+            mul_div(ideal_out - out, BPS, ideal_out)?
+        };
+        Ok(Quote {
+            output: out,
+            price_impact_bps,
+        })
     }
 
     /// Admin: send out tokens that are not part of the pool's reserves.

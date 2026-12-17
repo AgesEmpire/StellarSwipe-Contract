@@ -1,4 +1,6 @@
-use pair_pool::{DataKey, Error, FeeTier, PairPool, PairPoolClient, FEE_TIERS, TTL_EXTEND_TO};
+use pair_pool::{
+    DataKey, Error, FeeTier, PairPool, PairPoolClient, Quote, FEE_TIERS, TTL_EXTEND_TO,
+};
 use soroban_sdk::testutils::storage::{Instance as _, Persistent as _};
 use soroban_sdk::testutils::Address as _;
 use soroban_sdk::token::{StellarAssetClient, TokenClient};
@@ -144,4 +146,51 @@ fn skim_transfers_surplus_without_touching_reserves() {
     // Second skim has nothing to move.
     let skimmed_again = pool.skim(&recipient);
     assert_eq!(skimmed_again, (0, 0));
+}
+
+#[test]
+fn quote_matches_swap_and_does_not_change_state() {
+    let (env, pool, user, a, b) = setup(30);
+    pool.add_liquidity(&user, &100_000, &100_000);
+
+    let reserves_before = pool.reserves();
+    let q = pool.quote(&a, &10_000, &b);
+    let reserves_after = pool.reserves();
+
+    // Read-only: no state changes.
+    assert_eq!(reserves_before, reserves_after);
+    assert_eq!(TokenClient::new(&env, &a).balance(&user), 900_000);
+
+    // Quote reflects fee tier and price impact.
+    let expected_out = {
+        let amount_in: i128 = 10_000;
+        let reserve_in: i128 = 100_000;
+        let reserve_out: i128 = 100_000;
+        let net = amount_in * (10_000 - 30) / 10_000;
+        reserve_out * net / (reserve_in + net)
+    };
+    let ideal_out = 10_000i128 * 100_000 / 100_000;
+    let expected_impact = (ideal_out - expected_out) * 10_000 / ideal_out;
+    assert_eq!(
+        q,
+        Quote {
+            output: expected_out,
+            price_impact_bps: expected_impact,
+        }
+    );
+
+    // Actual swap matches quoted output.
+    let out = pool.swap(&user, &a, &10_000, &0);
+    assert_eq!(out, q.output);
+}
+
+#[test]
+fn quote_rejects_unknown_token_pair() {
+    let (_env, pool, user, a, _b) = setup(30);
+    pool.add_liquidity(&user, &100_000, &100_000);
+    // token_out must be the other pool token
+    assert_eq!(
+        pool.try_quote(&a, &1_000, &a),
+        Err(Ok(Error::UnknownToken))
+    );
 }
