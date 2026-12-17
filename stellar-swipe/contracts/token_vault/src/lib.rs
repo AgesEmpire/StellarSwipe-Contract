@@ -38,6 +38,18 @@ pub enum DataKey {
     ReferralFeeBps,
     /// Fees owed to `referrer`, denominated in `token`.
     ReferralFees(Address, Address),
+    /// Governance token accepted for staking (issue #1545).
+    GovernanceToken,
+    /// Staked governance-token balance of `user`.
+    StakedBalance(Address),
+    /// Ledger sequence of the user's most recent stake.
+    LastStakeLedger(Address),
+    /// Ledger sequence of the user's most recent unstake request.
+    UnstakeRequestedLedger(Address),
+    /// Amount queued for unstaking by `user`.
+    PendingUnstake(Address),
+    /// Mandatory cooldown, in ledgers, before staked tokens can be withdrawn.
+    StakeCooldownLedgers,
 }
 
 /// Reasons a vault call can fail.
@@ -65,6 +77,10 @@ pub enum VaultError {
     ReentrancyGuard = 9,
     /// Arithmetic overflowed.
     Overflow = 10,
+    /// The staking cooldown has not elapsed yet.
+    CooldownActive = 15,
+    /// No unstake request is pending.
+    NoPendingUnstake = 16,
     PriceImpactTooHigh = 11,
     OracleDeviation = 12,
     InvalidConfig = 13,
@@ -95,6 +111,7 @@ pub struct SwapParams {
 mod diag;
 mod metadata;
 mod permit;
+pub mod staking;
 
 #[contract]
 pub struct TokenVault;
@@ -215,6 +232,9 @@ fn do_swap(
         .instance()
         .get::<_, u32>(&DataKey::SwapFeeBps)
         .unwrap_or(0);
+    // Staking discounts are applied to the fee, never to the principal.
+    let discount = staking::fee_discount_bps(get_i128(env, &DataKey::StakedBalance(user.clone())));
+    let fee_bps = fee_bps * (10_000 - discount) / 10_000;
     let fee = amount_in
         .checked_mul(i128::from(fee_bps))
         .ok_or(VaultError::Overflow)?
@@ -476,6 +496,121 @@ impl TokenVault {
             );
             Ok(amount)
         })
+    }
+
+    // ── Governance-token staking (issue #1545) ──────────────────────────────
+
+    /// Admin: configure the governance token used for staking.
+    pub fn set_governance_token(env: Env, token: Address) -> Result<(), VaultError> {
+        admin(&env)?.require_auth();
+        env.storage().instance().set(&DataKey::GovernanceToken, &token);
+        Ok(())
+    }
+
+    /// Admin: configure the unstaking cooldown in ledger sequences.
+    pub fn set_stake_cooldown(env: Env, ledgers: u32) -> Result<(), VaultError> {
+        admin(&env)?.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::StakeCooldownLedgers, &ledgers);
+        Ok(())
+    }
+
+    /// Stake governance tokens to unlock a swap fee discount tier.
+    pub fn stake(env: Env, user: Address, amount: i128) -> Result<(), VaultError> {
+        user.require_auth();
+        if amount <= 0 {
+            return Err(VaultError::InvalidAmount);
+        }
+        let token: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::GovernanceToken)
+            .ok_or(VaultError::NotInitialized)?;
+        token::Client::new(&env, &token).transfer(&user, &env.current_contract_address(), &amount);
+        let key = DataKey::StakedBalance(user.clone());
+        let balance = get_i128(&env, &key)
+            .checked_add(amount)
+            .ok_or(VaultError::Overflow)?;
+        set_i128(&env, &key, balance);
+        env.storage().persistent().set(
+            &DataKey::LastStakeLedger(user),
+            &env.ledger().sequence(),
+        );
+        Ok(())
+    }
+
+    /// Queue `amount` of staked governance tokens for withdrawal.
+    pub fn request_unstake(env: Env, user: Address, amount: i128) -> Result<(), VaultError> {
+        user.require_auth();
+        if amount <= 0 {
+            return Err(VaultError::InvalidAmount);
+        }
+        let key = DataKey::StakedBalance(user.clone());
+        let staked = get_i128(&env, &key);
+        if staked < amount {
+            return Err(VaultError::InsufficientBalance);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::PendingUnstake(user.clone()), &amount);
+        env.storage().persistent().set(
+            &DataKey::UnstakeRequestedLedger(user),
+            &env.ledger().sequence(),
+        );
+        Ok(())
+    }
+
+    /// Complete a pending unstake once the configured cooldown has elapsed.
+    pub fn unstake(env: Env, user: Address) -> Result<i128, VaultError> {
+        user.require_auth();
+        let pending_key = DataKey::PendingUnstake(user.clone());
+        let amount: i128 = env
+            .storage()
+            .persistent()
+            .get(&pending_key)
+            .ok_or(VaultError::NoPendingUnstake)?;
+        let requested: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::UnstakeRequestedLedger(user.clone()))
+            .ok_or(VaultError::NoPendingUnstake)?;
+        let cooldown: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::StakeCooldownLedgers)
+            .unwrap_or(0);
+        let now = env.ledger().sequence();
+        if now < requested.saturating_add(cooldown) {
+            return Err(VaultError::CooldownActive);
+        }
+        let token: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::GovernanceToken)
+            .ok_or(VaultError::NotInitialized)?;
+        let balance_key = DataKey::StakedBalance(user.clone());
+        set_i128(&env, &balance_key, get_i128(&env, &balance_key) - amount);
+        env.storage().persistent().remove(&pending_key);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::UnstakeRequestedLedger(user.clone()));
+        token::Client::new(&env, &token).transfer(
+            &env.current_contract_address(),
+            &user,
+            &amount,
+        );
+        Ok(amount)
+    }
+
+    /// Staked governance-token balance of `user`.
+    pub fn staked_balance(env: Env, user: Address) -> i128 {
+        get_i128(&env, &DataKey::StakedBalance(user))
+    }
+
+    /// Fee discount in basis points currently earned by `user`.
+    pub fn fee_discount_bps(env: Env, user: Address) -> u32 {
+        staking::fee_discount_bps(get_i128(&env, &DataKey::StakedBalance(user)))
     }
 
     /// Withdraw `amount` of `token` from the caller's vault balance. Not
