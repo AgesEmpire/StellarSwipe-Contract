@@ -279,6 +279,25 @@ impl PairPool {
         Ok(out)
     }
 
+    /// Sync stored reserves to actual token balances held by the contract.
+    /// Permissionless: anyone can call to reconcile direct transfers.
+    pub fn sync(env: Env) -> Result<Reserves, Error> {
+        let (config, mut reserves) = load(&env)?;
+        let old = reserves.clone();
+        let actual_a =
+            token::Client::new(&env, &config.token_a).balance(&env.current_contract_address());
+        let actual_b =
+            token::Client::new(&env, &config.token_b).balance(&env.current_contract_address());
+        reserves.a = actual_a;
+        reserves.b = actual_b;
+        env.storage().instance().set(&DataKey::Reserves, &reserves);
+        env.events().publish(
+            (symbol_short!("sync"),),
+            (old.a, old.b, reserves.a, reserves.b),
+        );
+        Ok(reserves)
+    }
+
     /// Admin: send out tokens that are not part of the pool's reserves.
     pub fn recover_token(
         env: Env,

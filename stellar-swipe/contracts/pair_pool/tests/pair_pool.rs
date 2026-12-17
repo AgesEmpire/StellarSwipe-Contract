@@ -72,3 +72,20 @@ fn ttls_are_extended() {
         assert_eq!(env.storage().persistent().get_ttl(&key), TTL_EXTEND_TO);
     });
 }
+
+#[test]
+fn sync_updates_reserves_after_direct_transfer() {
+    let (env, pool, user, a, b) = setup(30);
+    pool.add_liquidity(&user, &10_000, &10_000);
+    // Simulate direct token transfers to the pool (not through swap/liquidity).
+    TokenClient::new(&env, &a).transfer(&user, &pool.address, &500);
+    TokenClient::new(&env, &b).transfer(&user, &pool.address, &200);
+
+    let before = pool.reserves();
+    assert_eq!((before.a, before.b), (10_000, 10_000));
+
+    let synced = pool.sync();
+    assert_eq!((synced.a, synced.b), (10_500, 10_200));
+    assert_eq!(pool.reserves().a, 10_500);
+    assert_eq!(pool.reserves().b, 10_200);
+}
