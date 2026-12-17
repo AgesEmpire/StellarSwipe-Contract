@@ -2,10 +2,13 @@
 
 #![no_std]
 
-use soroban_sdk::{contracttype, token, Address, Env, Vec};
+use soroban_sdk::{contracttype, symbol_short, token, Address, BytesN, Env, Vec};
 
 /// Maximum number of holdings returned in a single page.
 pub const MAX_HOLDINGS_PAGE_SIZE: u32 = 50;
+
+/// Minimum number of ledgers that must elapse between a commit and its reveal.
+pub const MIN_COMMIT_REVEAL_DELAY: u32 = 5;
 
 /// A single portfolio holding keyed by its canonical asset address.
 #[contracttype]
@@ -136,4 +139,101 @@ pub fn swap(
     );
 
     Ok(amount_out)
+}
+
+/// Error returned when a commit-reveal swap fails.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommitRevealError {
+    /// No commitment exists for the caller.
+    NoCommitment,
+    /// The revealed parameters do not hash to the committed value.
+    HashMismatch,
+    /// The reveal occurred before the minimum delay elapsed.
+    RevealTooEarly,
+    /// The underlying swap failed.
+    SwapFailed(SwapError),
+}
+
+/// A stored swap commitment with the ledger timestamp at which it was made.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SwapCommitment {
+    pub hash: BytesN<32>,
+    pub committed_at: u32,
+}
+
+/// Computes the commitment hash for a set of swap parameters.
+///
+/// The hash binds the caller, tokens, amounts, and minimum received so that a
+/// revealed swap cannot be altered after commitment.
+pub fn compute_swap_commitment(
+    env: &Env,
+    from: &Address,
+    token_in: &Address,
+    token_out: &Address,
+    amount: i128,
+    amount_out: i128,
+    min_received: i128,
+) -> BytesN<32> {
+    let mut data = soroban_sdk::Bytes::new(env);
+    data.append(&from.to_xdr(env));
+    data.append(&token_in.to_xdr(env));
+    data.append(&token_out.to_xdr(env));
+    data.append(&amount.to_xdr(env));
+    data.append(&amount_out.to_xdr(env));
+    data.append(&min_received.to_xdr(env));
+    env.crypto().sha256(&data).into()
+}
+
+/// Stores a swap commitment for `from` along with the current ledger timestamp.
+///
+/// Any previous commitment for `from` is overwritten.
+pub fn commit(env: &Env, from: &Address, hash: &BytesN<32>) {
+    let commitment = SwapCommitment {
+        hash: hash.clone(),
+        committed_at: env.ledger().timestamp(),
+    };
+    env.storage()
+        .persistent()
+        .set(&(symbol_short!("commit"), from.clone()), &commitment);
+}
+
+/// Verifies a revealed swap against the caller's commitment and executes it.
+///
+/// The revealed parameters must hash to the committed value, and at least
+/// [`MIN_COMMIT_REVEAL_DELAY`] ledgers must have elapsed since the commit.
+/// The commitment is consumed on success.
+pub fn reveal_and_swap(
+    env: &Env,
+    from: &Address,
+    to: &Address,
+    token_in: &Address,
+    token_out: &Address,
+    amount: i128,
+    amount_out: i128,
+    min_received: i128,
+) -> Result<i128, CommitRevealError> {
+    let key = (symbol_short!("commit"), from.clone());
+    let commitment: SwapCommitment = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .ok_or(CommitRevealError::NoCommitment)?;
+
+    let expected = compute_swap_commitment(
+        env, from, token_in, token_out, amount, amount_out, min_received,
+    );
+    if expected != commitment.hash {
+        return Err(CommitRevealError::HashMismatch);
+    }
+
+    let elapsed = env.ledger().sequence().saturating_sub(commitment.committed_at);
+    if elapsed < MIN_COMMIT_REVEAL_DELAY {
+        return Err(CommitRevealError::RevealTooEarly);
+    }
+
+    env.storage().persistent().remove(&key);
+
+    swap(env, from, to, token_in, token_out, amount, amount_out, min_received)
+        .map_err(CommitRevealError::SwapFailed)
 }
