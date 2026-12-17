@@ -72,6 +72,8 @@ pub const MAX_RETAINED_SETTLED_RECORDS: u32 = 500;
 const SETTLED_NEXT_SEQ_KEY: Symbol = symbol_short!("set_next");
 /// Instance key: sequence number of the oldest retained settled record.
 const SETTLED_HEAD_SEQ_KEY: Symbol = symbol_short!("set_head");
+/// Keeper address allowed to run automated operations (issue #1563).
+const KEEPER_KEY: Symbol = symbol_short!("keeper");
 
     UnknownRevenueSource = 7,
     BucketClosed = 8,
@@ -106,6 +108,8 @@ pub enum FeeCollectorError {
     /// Issue #1247: the collected amount cannot be added to the balance
     /// without overflowing. No state was mutated.
     ArithmeticOverflow = 14,
+    /// Caller is not the authorized keeper.
+    NotKeeper = 15,
     /// Issue #1171: an address argument is a sentinel (all-zero account,
     /// all-zero contract, or this contract). Shared code across contracts.
     InvalidAddress = 100,
@@ -313,6 +317,60 @@ impl FeeCollector {
             },
         );
 
+        Ok(())
+    }
+
+    /// Set or update the keeper address (admin only) — issue #1563.
+    pub fn set_keeper(
+        env: Env,
+        caller: Address,
+        keeper: Address,
+    ) -> Result<(), FeeCollectorError> {
+        Self::require_valid_address(&env, &caller)?;
+        Self::require_valid_address(&env, &keeper)?;
+        caller.require_auth();
+        Self::require_admin(&env, &caller)?;
+        env.storage().instance().set(&KEEPER_KEY, &keeper);
+        Ok(())
+    }
+
+    /// Get the configured keeper address, if any.
+    pub fn get_keeper(env: Env) -> Option<Address> {
+        env.storage().instance().get(&KEEPER_KEY)
+    }
+
+    fn require_keeper(env: &Env, caller: &Address) -> Result<(), FeeCollectorError> {
+        caller.require_auth();
+        let keeper: Address = env
+            .storage()
+            .instance()
+            .get(&KEEPER_KEY)
+            .ok_or(FeeCollectorError::NotKeeper)?;
+        if keeper != *caller {
+            return Err(FeeCollectorError::NotKeeper);
+        }
+        Ok(())
+    }
+
+    /// Keeper-only: distribute rewards (issue #1563). Minimal implementation.
+    pub fn distribute_rewards(env: Env, caller: Address) -> Result<(), FeeCollectorError> {
+        Self::require_keeper(&env, &caller)?;
+        // Minimal no-op action: emit a simple event by publishing with symbol
+        env.events().publish((Symbol::new(&env, "keeper_action"),), Symbol::new(&env, "dist_rewards"));
+        Ok(())
+    }
+
+    /// Keeper-only: compound fees (issue #1563). Minimal implementation.
+    pub fn compound_fees(env: Env, caller: Address) -> Result<(), FeeCollectorError> {
+        Self::require_keeper(&env, &caller)?;
+        env.events().publish((Symbol::new(&env, "keeper_action"),), Symbol::new(&env, "compound_fees"));
+        Ok(())
+    }
+
+    /// Keeper-only: update TWAP (issue #1563). Minimal implementation.
+    pub fn update_twap(env: Env, caller: Address) -> Result<(), FeeCollectorError> {
+        Self::require_keeper(&env, &caller)?;
+        env.events().publish((Symbol::new(&env, "keeper_action"),), Symbol::new(&env, "update_twap"));
         Ok(())
     }
 
