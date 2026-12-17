@@ -121,3 +121,27 @@ fn fee_tier_enum_maps_and_outputs_match_tiers() {
     };
     assert!(out_5 > out_30 && out_30 > out_100);
 }
+
+#[test]
+fn skim_transfers_surplus_without_touching_reserves() {
+    let (env, pool, user, a, b) = setup(30);
+    pool.add_liquidity(&user, &10_000, &10_000);
+
+    // Donate tokens directly to the pool (above tracked reserves).
+    TokenClient::new(&env, &a).transfer(&user, &pool.address, &500);
+    TokenClient::new(&env, &b).transfer(&user, &pool.address, &200);
+
+    let recipient = Address::generate(&env);
+    let skimmed = pool.skim(&recipient);
+    assert_eq!(skimmed, (500, 200));
+
+    // Surplus went to recipient; reserves stayed the same.
+    assert_eq!(TokenClient::new(&env, &a).balance(&recipient), 500);
+    assert_eq!(TokenClient::new(&env, &b).balance(&recipient), 200);
+    let reserves = pool.reserves();
+    assert_eq!((reserves.a, reserves.b), (10_000, 10_000));
+
+    // Second skim has nothing to move.
+    let skimmed_again = pool.skim(&recipient);
+    assert_eq!(skimmed_again, (0, 0));
+}

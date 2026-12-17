@@ -336,6 +336,31 @@ impl PairPool {
         Ok(())
     }
 
+    /// Permissionless: transfer any token balance above tracked reserves to `recipient`.
+    /// Reserves are unchanged.
+    pub fn skim(env: Env, recipient: Address) -> Result<(i128, i128), Error> {
+        let (config, reserves) = load(&env)?;
+        let contract = env.current_contract_address();
+
+        let held_a = token::Client::new(&env, &config.token_a).balance(&contract);
+        let surplus_a = held_a.saturating_sub(reserves.a);
+        if surplus_a > 0 {
+            push(&env, &config.token_a, &recipient, surplus_a);
+        }
+
+        let held_b = token::Client::new(&env, &config.token_b).balance(&contract);
+        let surplus_b = held_b.saturating_sub(reserves.b);
+        if surplus_b > 0 {
+            push(&env, &config.token_b, &recipient, surplus_b);
+        }
+
+        env.events().publish(
+            (symbol_short!("skimmed"), recipient.clone()),
+            (surplus_a, surplus_b),
+        );
+        Ok((surplus_a, surplus_b))
+    }
+
     pub fn reserves(env: Env) -> Result<Reserves, Error> {
         Ok(load(&env)?.1)
     }
