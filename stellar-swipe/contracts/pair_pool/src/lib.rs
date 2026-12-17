@@ -364,8 +364,8 @@ impl PairPool {
         Ok(reserves)
     }
 
-    /// Admin: send out tokens that are not part of the pool's reserves.
-    pub fn recover_token(
+    /// Admin: rescue tokens accidentally sent to the contract (surplus only).
+    pub fn rescue_tokens(
         env: Env,
         token: Address,
         amount: i128,
@@ -388,9 +388,21 @@ impl PairPool {
             return Err(Error::ReservedForPool);
         }
         push(&env, &token, &recipient, amount);
-        env.events()
-            .publish((symbol_short!("recovered"), token, recipient), amount);
+        env.events().publish(
+            (symbol_short!("rescue"), token, recipient.clone()),
+            amount,
+        );
         Ok(())
+    }
+
+    /// Admin: send out tokens that are not part of the pool's reserves.
+    pub fn recover_token(
+        env: Env,
+        token: Address,
+        amount: i128,
+        recipient: Address,
+    ) -> Result<(), Error> {
+        Self::rescue_tokens(env, token, amount, recipient)
     }
 
     pub fn reserves(env: Env) -> Result<Reserves, Error> {

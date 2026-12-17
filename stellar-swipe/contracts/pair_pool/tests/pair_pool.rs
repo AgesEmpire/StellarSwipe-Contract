@@ -63,6 +63,25 @@ fn only_surplus_tokens_can_be_recovered() {
 }
 
 #[test]
+fn rescue_tokens_moves_surplus_and_rejects_reserves() {
+    let (env, pool, user, a, _b) = setup(30);
+    pool.add_liquidity(&user, &10_000, &10_000);
+
+    // Cannot rescue pool reserves.
+    assert_eq!(
+        pool.try_rescue_tokens(&a, &1, &user),
+        Err(Ok(Error::ReservedForPool))
+    );
+
+    // Rescue surplus sent directly to the contract.
+    let recipient = Address::generate(&env);
+    TokenClient::new(&env, &a).transfer(&user, &pool.address, &500);
+    pool.rescue_tokens(&a, &500, &recipient);
+    assert_eq!(TokenClient::new(&env, &a).balance(&recipient), 500);
+    assert_eq!(pool.reserves().a, 10_000);
+}
+
+#[test]
 fn ttls_are_extended() {
     let (env, pool, user, _a, _b) = setup(30);
     pool.add_liquidity(&user, &10_000, &10_000);
