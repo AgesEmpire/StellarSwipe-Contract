@@ -7,6 +7,9 @@ use soroban_sdk::{contracttype, symbol_short, token, Address, Env, Vec};
 /// Maximum number of holdings returned in a single page.
 pub const MAX_HOLDINGS_PAGE_SIZE: u32 = 50;
 
+/// Temporary storage key used to track an active reentrancy lock.
+const REENTRANCY_LOCK_KEY: symbol_short = symbol_short!("reentrant");
+
 /// A single portfolio holding keyed by its canonical asset address.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -97,6 +100,28 @@ pub enum SwapError {
     SlippageExceeded,
 }
 
+/// Error returned when a reentrant call is detected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContractError {
+    /// A reentrant call was attempted while the guard was held.
+    Reentrant,
+}
+
+/// Acquires the reentrancy lock in temporary storage.
+///
+/// Panics with [`ContractError::Reentrant`] if the lock is already held.
+pub fn lock(env: &Env) {
+    if env.storage().temporary().has(&REENTRANCY_LOCK_KEY) {
+        panic!("{:?}", ContractError::Reentrant);
+    }
+    env.storage().temporary().set(&REENTRANCY_LOCK_KEY, &true);
+}
+
+/// Releases the reentrancy lock from temporary storage.
+pub fn unlock(env: &Env) {
+    env.storage().temporary().remove(&REENTRANCY_LOCK_KEY);
+}
+
 /// Event schema emitted by this module.
 ///
 /// - `swap`: topics `(symbol_short!("swap"), token_in, token_out)` with data
@@ -125,11 +150,15 @@ pub fn swap(
     amount_out: i128,
     min_received: i128,
 ) -> Result<i128, SwapError> {
+    lock(env);
+
     if amount <= 0 {
+        unlock(env);
         return Err(SwapError::InvalidAmount);
     }
 
     if amount_out < min_received {
+        unlock(env);
         return Err(SwapError::SlippageExceeded);
     }
 
@@ -144,6 +173,7 @@ pub fn swap(
         (amount, amount_out),
     );
 
+    unlock(env);
     Ok(amount_out)
 }
 
@@ -226,6 +256,19 @@ mod tests {
         assert!(events.iter().any(|(_, topics, _)| {
             topics.len() == 3 && topics.get(0) == Some(symbol_short!("remove_liquidity").into())
         }));
+    }
+
+    #[test]
+    #[should_panic]
+    fn reentrant_call_panics() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, DummyContract);
+
+        env.as_contract(&contract_id, || {
+            lock(&env);
+            // Simulate a reentrant call while the lock is still held.
+            lock(&env);
+        });
     }
 
     #[soroban_sdk::contract]
