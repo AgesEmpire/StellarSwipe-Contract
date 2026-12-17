@@ -64,11 +64,32 @@ pub struct Reserves {
 
 #[contracttype]
 #[derive(Clone)]
+pub struct RewardState {
+    pub reward_token: Address,
+    pub reward_rate: i128, // tokens per ledger
+    pub last_ledger: u32,
+    pub acc_reward_per_share: i128, // scaled by PRECISION
+    pub reward_reserve: i128,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub struct UserReward {
+    pub pending: i128,
+    pub reward_debt: i128,
+}
+
+#[contracttype]
+#[derive(Clone)]
 pub enum DataKey {
     Config,
     Reserves,
     Shares(Address),
+    RewardState,
+    UserReward(Address),
 }
+
+const PRECISION: i128 = 1_000_000_000_000; // 1e12
 
 fn mul_div(x: i128, y: i128, d: i128) -> Result<i128, Error> {
     x.checked_mul(y)
@@ -127,8 +148,6 @@ fn push(env: &Env, token: &Address, to: &Address, amount: i128) {
     token::Client::new(env, token).transfer(&env.current_contract_address(), to, &amount);
 }
 
-/// Compute StableSwap invariant D for two balances (n=2).
-/// A*n^n*sum + D = A*D*n^n + D^(n+1)/(n^n * prod)
 fn get_d(x: i128, y: i128, amp: u32) -> Result<i128, Error> {
     let s = x.checked_add(y).ok_or(Error::Overflow)?;
     if s == 0 {
@@ -138,29 +157,19 @@ fn get_d(x: i128, y: i128, amp: u32) -> Result<i128, Error> {
     let mut d = s;
     let mut i = 0;
     while i < 255 {
-        // D_P = D^(n+1) / (n^n * prod) = D^3 / (4 * x * y)
+        // D_P = D^3 / (4 * x * y)
         let d_p = d
-            .checked_mul(d)
-            .ok_or(Error::Overflow)?
-            .checked_div(x.checked_mul(2).ok_or(Error::Overflow)?)
-            .ok_or(Error::Overflow)?
-            .checked_mul(d)
-            .ok_or(Error::Overflow)?
-            .checked_div(y.checked_mul(2).ok_or(Error::Overflow)?)
-            .ok_or(Error::Overflow)?;
+            .checked_mul(d).ok_or(Error::Overflow)?
+            .checked_div(x.checked_mul(2).ok_or(Error::Overflow)?).ok_or(Error::Overflow)?
+            .checked_mul(d).ok_or(Error::Overflow)?
+            .checked_div(y.checked_mul(2).ok_or(Error::Overflow)?).ok_or(Error::Overflow)?;
         let d_prev = d;
-        let numerator = (ann
-            .checked_mul(s)
-            .ok_or(Error::Overflow)?
-            .checked_add(d_p.checked_mul(2).ok_or(Error::Overflow)?)
-            .ok_or(Error::Overflow)?)
-        .checked_mul(d)
-        .ok_or(Error::Overflow)?;
+        let numerator = (ann.checked_mul(s).ok_or(Error::Overflow)?
+            .checked_add(d_p.checked_mul(2).ok_or(Error::Overflow)?).ok_or(Error::Overflow)?)
+            .checked_mul(d).ok_or(Error::Overflow)?;
         let denominator = (ann.checked_sub(1).ok_or(Error::Overflow)?)
-            .checked_mul(d)
-            .ok_or(Error::Overflow)?
-            .checked_add(d_p.checked_mul(3).ok_or(Error::Overflow)?)
-            .ok_or(Error::Overflow)?;
+            .checked_mul(d).ok_or(Error::Overflow)?
+            .checked_add(d_p.checked_mul(3).ok_or(Error::Overflow)?).ok_or(Error::Overflow)?;
         d = numerator.checked_div(denominator).ok_or(Error::Overflow)?;
         let diff = if d > d_prev { d - d_prev } else { d_prev - d };
         if diff <= 1 {
@@ -171,38 +180,23 @@ fn get_d(x: i128, y: i128, amp: u32) -> Result<i128, Error> {
     Ok(d)
 }
 
-/// Compute new reserve of output token given new input reserve and invariant D.
 fn get_y(x_new: i128, amp: u32, d: i128) -> Result<i128, Error> {
     let ann = (amp as i128).checked_mul(2).ok_or(Error::Overflow)?; // A*n
-    // c = D^(n+1) / (n^n * x_new * Ann) ; n=2
+    // c = D^3 / (4 * x_new * Ann)
     let c = d
-        .checked_mul(d)
-        .ok_or(Error::Overflow)?
-        .checked_div(x_new.checked_mul(2).ok_or(Error::Overflow)?)
-        .ok_or(Error::Overflow)?
-        .checked_mul(d)
-        .ok_or(Error::Overflow)?
-        .checked_div(ann.checked_mul(2).ok_or(Error::Overflow)?)
-        .ok_or(Error::Overflow)?;
-    let b = x_new
-        .checked_add(d.checked_div(ann).ok_or(Error::Overflow)?)
-        .ok_or(Error::Overflow)?;
+        .checked_mul(d).ok_or(Error::Overflow)?
+        .checked_div(x_new.checked_mul(2).ok_or(Error::Overflow)?).ok_or(Error::Overflow)?
+        .checked_mul(d).ok_or(Error::Overflow)?
+        .checked_div(ann.checked_mul(2).ok_or(Error::Overflow)?).ok_or(Error::Overflow)?;
+    let b = x_new.checked_add(d.checked_div(ann).ok_or(Error::Overflow)?).ok_or(Error::Overflow)?;
     let mut y = d;
     let mut i = 0;
     while i < 255 {
         let y_prev = y;
-        let numerator = y
-            .checked_mul(y)
-            .ok_or(Error::Overflow)?
-            .checked_add(c)
-            .ok_or(Error::Overflow)?;
-        let denominator = y
-            .checked_mul(2)
-            .ok_or(Error::Overflow)?
-            .checked_add(b)
-            .ok_or(Error::Overflow)?
-            .checked_sub(d)
-            .ok_or(Error::Overflow)?;
+        let numerator = y.checked_mul(y).ok_or(Error::Overflow)?.checked_add(c).ok_or(Error::Overflow)?;
+        let denominator = y.checked_mul(2).ok_or(Error::Overflow)?
+            .checked_add(b).ok_or(Error::Overflow)?
+            .checked_sub(d).ok_or(Error::Overflow)?;
         y = numerator.checked_div(denominator).ok_or(Error::Overflow)?;
         let diff = if y > y_prev { y - y_prev } else { y_prev - y };
         if diff <= 1 {
@@ -213,19 +207,17 @@ fn get_y(x_new: i128, amp: u32, d: i128) -> Result<i128, Error> {
     Ok(y)
 }
 
-fn stable_out(
-    reserve_in: i128,
-    reserve_out: i128,
-    amount_in: i128,
-    amp: u32,
-    fee_bps: u32,
-) -> Result<i128, Error> {
+fn stable_out(reserve_in: i128, reserve_out: i128, amount_in: i128, amp: u32, fee_bps: u32) -> Result<i128, Error> {
     let d = get_d(reserve_in, reserve_out, amp)?;
     let net = mul_div(amount_in, BPS - i128::from(fee_bps), BPS)?;
     let x_new = reserve_in.checked_add(net).ok_or(Error::Overflow)?;
     let y_new = get_y(x_new, amp, d)?;
     let out = reserve_out.checked_sub(y_new).ok_or(Error::Overflow)?;
-    if out <= 0 || out >= reserve_out {
+    if out <= 0 {
+        return Err(Error::InsufficientLiquidity);
+    }
+    // Ensure we don't return more than reserve
+    if out >= reserve_out {
         return Err(Error::InsufficientLiquidity);
     }
     Ok(out)
@@ -233,7 +225,8 @@ fn stable_out(
 
 fn cp_out(reserve_in: i128, reserve_out: i128, amount_in: i128, fee_bps: u32) -> Result<i128, Error> {
     let net = mul_div(amount_in, BPS - i128::from(fee_bps), BPS)?;
-    mul_div(reserve_out, net, reserve_in + net)
+    let out = mul_div(reserve_out, net, reserve_in + net)?;
+    Ok(out)
 }
 
 #[contract]
@@ -314,6 +307,7 @@ impl PairPool {
         if amount_a <= 0 || amount_b <= 0 {
             return Err(Error::InvalidAmount);
         }
+        Self::sync_rewards(&env, &reserves);
         let (used_a, used_b, shares) = if reserves.total_shares == 0 {
             let shares = isqrt(amount_a.checked_mul(amount_b).ok_or(Error::Overflow)?);
             (amount_a, amount_b, shares)
@@ -342,12 +336,15 @@ impl PairPool {
         pull(&env, &config.token_b, &user, used_b);
         reserves.a = reserves.a.checked_add(used_a).ok_or(Error::Overflow)?;
         reserves.b = reserves.b.checked_add(used_b).ok_or(Error::Overflow)?;
+        let before = shares_of(&env, &user);
         reserves.total_shares = reserves
             .total_shares
             .checked_add(shares)
             .ok_or(Error::Overflow)?;
         env.storage().instance().set(&DataKey::Reserves, &reserves);
-        set_shares(&env, &user, shares_of(&env, &user) + shares);
+        let after = before + shares;
+        set_shares(&env, &user, after);
+        Self::settle_user_reward(&env, &user, before, after);
         Ok((used_a, used_b, shares))
     }
 
@@ -358,20 +355,27 @@ impl PairPool {
         if shares <= 0 || shares > held {
             return Err(Error::InsufficientShares);
         }
+        Self::sync_rewards(&env, &reserves);
         let out_a = mul_div(reserves.a, shares, reserves.total_shares)?;
         let out_b = mul_div(reserves.b, shares, reserves.total_shares)?;
         reserves.a -= out_a;
         reserves.b -= out_b;
         reserves.total_shares -= shares;
         env.storage().instance().set(&DataKey::Reserves, &reserves);
-        set_shares(&env, &user, held - shares);
+        let after = held - shares;
+        set_shares(&env, &user, after);
+        Self::settle_user_reward(&env, &user, held, after);
         push(&env, &config.token_a, &user, out_a);
         push(&env, &config.token_b, &user, out_b);
         Ok((out_a, out_b))
     }
 
     /// Quote output amount for a swap without executing it.
-    pub fn get_amount_out(env: Env, token_in: Address, amount_in: i128) -> Result<i128, Error> {
+    pub fn get_amount_out(
+        env: Env,
+        token_in: Address,
+        amount_in: i128,
+    ) -> Result<i128, Error> {
         let (config, reserves) = load(&env)?;
         if amount_in <= 0 {
             return Err(Error::InvalidAmount);
@@ -462,14 +466,138 @@ impl PairPool {
         } else {
             0
         };
+        // do not allow draining configured reward reserve
+        let reward_reserved = if let Some(rs) = env.storage().instance().get::<_, RewardState>(&DataKey::RewardState) {
+            if rs.reward_token == token { rs.reward_reserve } else { 0 }
+        } else { 0 };
         let held = token::Client::new(&env, &token).balance(&env.current_contract_address());
-        if amount > held - reserved {
+        if amount > held - reserved - reward_reserved {
             return Err(Error::ReservedForPool);
         }
         push(&env, &token, &recipient, amount);
         env.events()
             .publish((symbol_short!("recovered"), token, recipient), amount);
         Ok(())
+    }
+
+    // -------- Liquidity mining rewards (issue #1550) --------
+
+    /// Admin configures or updates reward distribution.
+    /// `reward_rate` is tokens per ledger. Call with same token to update rate.
+    pub fn set_reward(env: Env, reward_token: Address, reward_rate: i128) -> Result<(), Error> {
+        let (config, reserves) = load(&env)?;
+        config.admin.require_auth();
+        if reward_rate < 0 {
+            return Err(Error::InvalidAmount);
+        }
+        Self::sync_rewards(&env, &reserves);
+        let mut rs = env
+            .storage()
+            .instance()
+            .get::<_, RewardState>(&DataKey::RewardState)
+            .unwrap_or(RewardState {
+                reward_token: reward_token.clone(),
+                reward_rate: 0,
+                last_ledger: env.ledger().sequence(),
+                acc_reward_per_share: 0,
+                reward_reserve: 0,
+            });
+        rs.reward_token = reward_token;
+        rs.reward_rate = reward_rate;
+        rs.last_ledger = env.ledger().sequence();
+        env.storage().instance().set(&DataKey::RewardState, &rs);
+        Ok(())
+    }
+
+    /// Fund reward reserve. Anyone can fund.
+    pub fn fund_rewards(env: Env, funder: Address, amount: i128) -> Result<(), Error> {
+        funder.require_auth();
+        let (_, _) = load(&env)?;
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        let mut rs = env
+            .storage()
+            .instance()
+            .get::<_, RewardState>(&DataKey::RewardState)
+            .ok_or(Error::InvalidConfig)?;
+        pull(&env, &rs.reward_token, &funder, amount);
+        rs.reward_reserve = rs.reward_reserve.checked_add(amount).ok_or(Error::Overflow)?;
+        env.storage().instance().set(&DataKey::RewardState, &rs);
+        Ok(())
+    }
+
+    /// Accrued rewards for a user (not yet claimed).
+    pub fn pending_rewards(env: Env, who: Address) -> Result<i128, Error> {
+        let (_, reserves) = load(&env)?;
+        let Some(mut rs) = env.storage().instance().get::<_, RewardState>(&DataKey::RewardState) else {
+            return Ok(0);
+        };
+        Self::update_reward_state(&env, &reserves, &mut rs);
+        let shares = shares_of(&env, &who);
+        let ur = env.storage().persistent().get::<_, UserReward>(&DataKey::UserReward(who.clone())).unwrap_or(UserReward{pending:0,reward_debt:0});
+        let accrued = shares
+            .checked_mul(rs.acc_reward_per_share).ok_or(Error::Overflow)?
+            .checked_div(PRECISION).ok_or(Error::Overflow)?;
+        Ok(ur.pending.checked_add(accrued - ur.reward_debt).ok_or(Error::Overflow)?)
+    }
+
+    /// Claim accrued rewards to caller.
+    pub fn claim_rewards(env: Env, user: Address) -> Result<i128, Error> {
+        user.require_auth();
+        let (_, reserves) = load(&env)?;
+        Self::sync_rewards(&env, &reserves);
+        let before = shares_of(&env, &user);
+        Self::settle_user_reward(&env, &user, before, before);
+        let key = DataKey::UserReward(user.clone());
+        let mut ur = env.storage().persistent().get::<_, UserReward>(&key).unwrap_or(UserReward{pending:0,reward_debt:0});
+        let pending = ur.pending;
+        if pending <= 0 {
+            return Ok(0);
+        }
+        let mut rs = env.storage().instance().get::<_, RewardState>(&DataKey::RewardState).ok_or(Error::InvalidConfig)?;
+        let pay = if pending > rs.reward_reserve { rs.reward_reserve } else { pending };
+        if pay <= 0 { return Ok(0); }
+        ur.pending -= pay;
+        rs.reward_reserve -= pay;
+        env.storage().persistent().set(&key, &ur);
+        env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        env.storage().instance().set(&DataKey::RewardState, &rs);
+        push(&env, &rs.reward_token, &user, pay);
+        Ok(pay)
+    }
+
+    fn update_reward_state(env: &Env, reserves: &Reserves, rs: &mut RewardState) {
+        let now = env.ledger().sequence();
+        if now <= rs.last_ledger {
+            return;
+        }
+        let elapsed = (now - rs.last_ledger) as i128;
+        if reserves.total_shares > 0 && rs.reward_rate > 0 {
+            let reward = elapsed * rs.reward_rate;
+            rs.acc_reward_per_share = rs.acc_reward_per_share + (reward * PRECISION) / reserves.total_shares;
+        }
+        rs.last_ledger = now;
+    }
+
+    fn sync_rewards(env: &Env, reserves: &Reserves) {
+        if let Some(mut rs) = env.storage().instance().get::<_, RewardState>(&DataKey::RewardState) {
+            Self::update_reward_state(env, reserves, &mut rs);
+            env.storage().instance().set(&DataKey::RewardState, &rs);
+        }
+    }
+
+    fn settle_user_reward(env: &Env, user: &Address, old_shares: i128, new_shares: i128) {
+        let Some(rs) = env.storage().instance().get::<_, RewardState>(&DataKey::RewardState) else { return; };
+        let key = DataKey::UserReward(user.clone());
+        let mut ur = env.storage().persistent().get::<_, UserReward>(&key).unwrap_or(UserReward{pending:0,reward_debt:0});
+        let accrued = old_shares * rs.acc_reward_per_share / PRECISION;
+        if accrued > ur.reward_debt {
+            ur.pending += accrued - ur.reward_debt;
+        }
+        ur.reward_debt = new_shares * rs.acc_reward_per_share / PRECISION;
+        env.storage().persistent().set(&key, &ur);
+        env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     pub fn reserves(env: Env) -> Result<Reserves, Error> {

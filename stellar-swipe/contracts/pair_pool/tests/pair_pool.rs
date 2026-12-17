@@ -1,6 +1,6 @@
 use pair_pool::{DataKey, Error, PairPool, PairPoolClient, FEE_TIERS, TTL_EXTEND_TO};
 use soroban_sdk::testutils::storage::{Instance as _, Persistent as _};
-use soroban_sdk::testutils::Address as _;
+use soroban_sdk::testutils::{Address as _, Ledger as _};
 use soroban_sdk::token::{StellarAssetClient, TokenClient};
 use soroban_sdk::{Address, Env};
 
@@ -91,4 +91,31 @@ fn stable_swap_has_lower_slippage_than_constant_product() {
     // Both should be positive and less than input.
     assert!(cp_out > 0);
     assert!(stable_out < 10_000);
+}
+
+#[test]
+fn liquidity_mining_rewards_accrue_and_claim() {
+    let (env, pool, user, _a, b) = setup(30);
+    // user deposits liquidity (gets shares)
+    pool.add_liquidity(&user, &100_000, &100_000);
+
+    // configure reward token (use token b as reward token for simplicity) and rate
+    // rate = 10 tokens per ledger
+    pool.set_reward(&b, &10);
+    // fund rewards (admin/user already has tokens; mint/transfer handled by mock auth)
+    // fund from user balance
+    pool.fund_rewards(&user, &1_000);
+
+    // advance ledgers
+    env.ledger().with_mut(|l| l.sequence_number = l.sequence_number + 10);
+
+    let pending = pool.pending_rewards(&user);
+    assert_eq!(pending, 100); // 10 ledgers * 10 tokens
+
+    let claimed = pool.claim_rewards(&user);
+    assert_eq!(claimed, 100);
+
+    // after claim, no pending (same ledger)
+    let pending_after = pool.pending_rewards(&user);
+    assert_eq!(pending_after, 0);
 }
