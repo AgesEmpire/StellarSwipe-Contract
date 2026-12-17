@@ -13,6 +13,13 @@ const VERSION_KEY: soroban_sdk::Symbol = symbol_short!("version");
 /// Storage key for the version changelog.
 const CHANGELOG_KEY: soroban_sdk::Symbol = symbol_short!("changelog");
 
+/// Storage key for the liquidity lock record.
+const LOCK_KEY: soroban_sdk::Symbol = symbol_short!("lock");
+
+/// Boost multiplier applied to reward accrual for locked positions, expressed
+/// in basis points (1.5x = 15_000 bps).
+pub const LOCK_BOOST_BPS: i128 = 15_000;
+
 /// A single portfolio holding keyed by its canonical asset address.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -45,6 +52,31 @@ pub struct VersionEntry {
     pub version: String,
     /// Ledger timestamp at which the version was recorded.
     pub timestamp: u64,
+}
+
+/// A liquidity lock record stored in persistent storage.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LockRecord {
+    /// Amount of LP tokens locked.
+    pub amount: i128,
+    /// Ledger sequence at which the lock may be released.
+    pub unlock_ledger: u32,
+}
+
+/// Error returned when a liquidity lock operation cannot be completed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LockError {
+    /// The requested lock amount is not positive.
+    InvalidAmount,
+    /// The unlock ledger is not in the future.
+    InvalidUnlockLedger,
+    /// A lock already exists for this position.
+    AlreadyLocked,
+    /// No lock exists for this position.
+    NotLocked,
+    /// The lock has not yet reached its unlock ledger.
+    StillLocked,
 }
 
 /// Returns the effective page size, capped at [`MAX_HOLDINGS_PAGE_SIZE`].
@@ -145,6 +177,100 @@ pub fn get_changelog(env: &Env) -> Vec<VersionEntry> {
         .unwrap_or_else(|| Vec::new(env))
 }
 
+/// Locks `amount` of LP tokens until `unlock_ledger`, storing the lock record
+/// in persistent storage.
+///
+/// The lock is enforced by ledger sequence checks: locked tokens cannot be
+/// withdrawn until the current ledger sequence reaches `unlock_ledger`.
+pub fn lock_liquidity(
+    env: &Env,
+    amount: i128,
+    unlock_ledger: u32,
+) -> Result<LockRecord, LockError> {
+    if amount <= 0 {
+        return Err(LockError::InvalidAmount);
+    }
+
+    if unlock_ledger <= env.ledger().sequence() {
+        return Err(LockError::InvalidUnlockLedger);
+    }
+
+    if env.storage().persistent().has(&LOCK_KEY) {
+        return Err(LockError::AlreadyLocked);
+    }
+
+    let record = LockRecord {
+        amount,
+        unlock_ledger,
+    };
+
+    env.storage().persistent().set(&LOCK_KEY, &record);
+
+    env.events().publish(
+        (symbol_short!("lock"),),
+        (amount, unlock_ledger),
+    );
+
+    Ok(record)
+}
+
+/// Returns the active lock record, if any.
+pub fn get_lock(env: &Env) -> Option<LockRecord> {
+    env.storage().persistent().get(&LOCK_KEY)
+}
+
+/// Returns the amount of LP tokens that may be withdrawn at the current ledger.
+///
+/// Locked tokens are excluded from withdrawal until the unlock ledger is
+/// reached. Once unlocked, the full locked amount becomes withdrawable.
+pub fn withdrawable_amount(env: &Env, balance: i128) -> i128 {
+    match get_lock(env) {
+        Some(record) if env.ledger().sequence() < record.unlock_ledger => {
+            let locked = if record.amount > balance {
+                balance
+            } else {
+                record.amount
+            };
+            balance - locked
+        }
+        _ => balance,
+    }
+}
+
+/// Releases the lock once the unlock ledger has been reached.
+pub fn unlock_liquidity(env: &Env) -> Result<LockRecord, LockError> {
+    let record = match get_lock(env) {
+        Some(record) => record,
+        None => return Err(LockError::NotLocked),
+    };
+
+    if env.ledger().sequence() < record.unlock_ledger {
+        return Err(LockError::StillLocked);
+    }
+
+    env.storage().persistent().remove(&LOCK_KEY);
+
+    env.events().publish(
+        (symbol_short!("unlock"),),
+        (record.amount, record.unlock_ledger),
+    );
+
+    Ok(record)
+}
+
+/// Applies the lock boost multiplier to a base reward amount.
+///
+/// Locked positions accrue rewards at [`LOCK_BOOST_BPS`] (1.5x); unlocked
+/// positions accrue at the base rate (1x).
+pub fn boosted_reward(env: &Env, base_reward: i128) -> i128 {
+    match get_lock(env) {
+        Some(record) if env.ledger().sequence() < record.unlock_ledger => {
+            base_reward * LOCK_BOOST_BPS / 10_000
+        }
+        _ => base_reward,
+    }
+}
+
 /// Error returned when a token swap cannot be completed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SwapError {
@@ -223,5 +349,66 @@ mod tests {
         assert_eq!(changelog.get(0).unwrap().timestamp, 1_000);
         assert_eq!(changelog.get(1).unwrap().version, v2);
         assert_eq!(changelog.get(1).unwrap().timestamp, 2_000);
+    }
+
+    #[test]
+    fn lock_liquidity_stores_record_and_enforces_withdrawal() {
+        let env = Env::default();
+        env.ledger().set_sequence_number(100);
+
+        let record = lock_liquidity(&env, 1_000, 200).unwrap();
+        assert_eq!(record.amount, 1_000);
+        assert_eq!(record.unlock_ledger, 200);
+        assert_eq!(get_lock(&env), Some(record));
+
+        // Locked tokens are excluded from withdrawal before the unlock ledger.
+        assert_eq!(withdrawable_amount(&env, 1_000), 0);
+        assert_eq!(withdrawable_amount(&env, 1_500), 500);
+
+        // Still locked at ledger 199.
+        env.ledger().set_sequence_number(199);
+        assert_eq!(unlock_liquidity(&env), Err(LockError::StillLocked));
+
+        // Unlock ledger reached: full balance becomes withdrawable.
+        env.ledger().set_sequence_number(200);
+        assert_eq!(withdrawable_amount(&env, 1_000), 1_000);
+        assert_eq!(unlock_liquidity(&env).unwrap().amount, 1_000);
+        assert_eq!(get_lock(&env), None);
+    }
+
+    #[test]
+    fn lock_liquidity_rejects_invalid_inputs() {
+        let env = Env::default();
+        env.ledger().set_sequence_number(100);
+
+        assert_eq!(lock_liquidity(&env, 0, 200), Err(LockError::InvalidAmount));
+        assert_eq!(
+            lock_liquidity(&env, 1_000, 100),
+            Err(LockError::InvalidUnlockLedger)
+        );
+
+        lock_liquidity(&env, 1_000, 200).unwrap();
+        assert_eq!(
+            lock_liquidity(&env, 1_000, 300),
+            Err(LockError::AlreadyLocked)
+        );
+    }
+
+    #[test]
+    fn boosted_reward_applies_multiplier_while_locked() {
+        let env = Env::default();
+        env.ledger().set_sequence_number(100);
+
+        // Unlocked positions accrue at the base rate.
+        assert_eq!(boosted_reward(&env, 1_000), 1_000);
+
+        lock_liquidity(&env, 1_000, 200).unwrap();
+
+        // Locked positions accrue at 1.5x.
+        assert_eq!(boosted_reward(&env, 1_000), 1_500);
+
+        // Boost no longer applies once the unlock ledger is reached.
+        env.ledger().set_sequence_number(200);
+        assert_eq!(boosted_reward(&env, 1_000), 1_000);
     }
 }

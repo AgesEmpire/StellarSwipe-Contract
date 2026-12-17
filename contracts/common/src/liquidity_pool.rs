@@ -1,4 +1,4 @@
-//! Liquidity pool deposit and withdrawal logic (issues #1505, #1506).
+//! Liquidity pool deposit and withdrawal logic (issues #1505, #1506, #1586).
 //!
 //! Provides `deposit()` and `withdraw()` entry points that accept token A and
 //! token B amounts, mint/burn LP tokens proportional to the depositor's pool
@@ -37,6 +37,8 @@ pub enum WithdrawError {
     InsufficientLiquidity,
     /// The withdrawal would overflow the returned amounts.
     Overflow,
+    /// The requested LP tokens are locked until the unlock ledger is reached.
+    LiquidityLocked,
 }
 
 /// Error returned by [`LiquidityPool::get_amount_out`].
@@ -69,8 +71,36 @@ pub enum DecimalError {
     UnsupportedDecimals,
 }
 
+/// Error returned by [`LiquidityPool::lock_liquidity`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockError {
+    /// The requested lock amount is zero or negative.
+    InvalidAmount,
+    /// The unlock ledger is not in the future relative to the current ledger.
+    InvalidUnlockLedger,
+    /// The lock would overflow the locked balance.
+    Overflow,
+}
+
 /// Default swap fee in basis points (0.30%).
 pub const DEFAULT_FEE_BPS: u32 = 30;
+
+/// Boost multiplier applied to reward accrual for locked positions, expressed
+/// in basis points (2x = 20_000 bps).
+pub const LOCK_BOOST_BPS: u32 = 20_000;
+
+/// A time-based liquidity lock record (issue #1586).
+///
+/// Locked LP tokens are excluded from withdrawal until `unlock_ledger` is
+/// reached, and earn a boosted reward multiplier while locked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiquidityLock {
+    /// Amount of LP tokens locked.
+    pub amount: i128,
+    /// Ledger sequence at which the lock expires.
+    pub unlock_ledger: u32,
+}
 
 /// Pool reserves and LP token supply.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +121,8 @@ pub struct LiquidityPool {
     pub decimals_a: u32,
     /// Native decimal precision of token B (read from its contract).
     pub decimals_b: u32,
+    /// Active liquidity lock record, if any (issue #1586).
+    pub lock: Option<LiquidityLock>,
 }
 
 impl LiquidityPool {
@@ -135,6 +167,58 @@ impl LiquidityPool {
     /// Return the accumulated fees collected for token A and token B.
     pub fn accumulated_fees(&self) -> (i128, i128) {
         (self.accumulated_fee_a, self.accumulated_fee_b)
+    }
+
+    /// Voluntarily lock `amount` LP tokens until `unlock_ledger` (issue #1586).
+    ///
+    /// The lock record is stored in the pool's persistent state. Locked LP
+    /// tokens are excluded from withdrawal until the current ledger reaches
+    /// `unlock_ledger`, and earn a boosted reward multiplier while locked.
+    pub fn lock_liquidity(
+        &mut self,
+        amount: i128,
+        unlock_ledger: u32,
+        current_ledger: u32,
+    ) -> Result<(), LockError> {
+        if amount <= 0 {
+            return Err(LockError::InvalidAmount);
+        }
+        if unlock_ledger <= current_ledger {
+            return Err(LockError::InvalidUnlockLedger);
+        }
+        let existing = self.lock.map(|l| l.amount).unwrap_or(0);
+        let total = existing.checked_add(amount).ok_or(LockError::Overflow)?;
+        self.lock = Some(LiquidityLock {
+            amount: total,
+            unlock_ledger,
+        });
+        Ok(())
+    }
+
+    /// Return the amount of LP tokens currently locked at `current_ledger`.
+    pub fn locked_amount(&self, current_ledger: u32) -> i128 {
+        match self.lock {
+            Some(lock) if current_ledger < lock.unlock_ledger => lock.amount,
+            _ => 0,
+        }
+    }
+
+    /// Return the reward boost multiplier in basis points for the current
+    /// ledger. Locked positions earn [`LOCK_BOOST_BPS`]; unlocked positions
+    /// earn the base multiplier (10_000 bps = 1x).
+    pub fn reward_boost_bps(&self, current_ledger: u32) -> u32 {
+        if self.locked_amount(current_ledger) > 0 {
+            LOCK_BOOST_BPS
+        } else {
+            10_000
+        }
+    }
+
+    /// Accrue rewards for `base_reward` at `current_ledger`, applying the
+    /// boost multiplier for locked positions (issue #1586).
+    pub fn accrue_reward(&self, base_reward: i128, current_ledger: u32) -> i128 {
+        let boost = self.reward_boost_bps(current_ledger) as i128;
+        base_reward.saturating_mul(boost) / 10_000
     }
 
     /// Deposit `amount_a` of token A and `amount_b` of token B, minting LP
@@ -205,52 +289,4 @@ impl LiquidityPool {
     /// Burn `lp_amount` LP tokens and withdraw the caller's proportional share
     /// of the pool reserves.
     ///
-    /// The returned amounts are computed from the current reserves:
-    /// `amount_a = lp_amount * reserve_a / total_lp_supply` and likewise for
-    /// token B. Reserves and the LP supply are decremented in place on success.
-    ///
-    /// Returns the `(amount_a, amount_b)` withdrawn from the pool.
-    pub fn withdraw(&mut self, lp_amount: i128) -> Result<(i128, i128), WithdrawError> {
-        if lp_amount <= 0 {
-            return Err(WithdrawError::InvalidAmount);
-        }
-        if self.total_lp_supply == 0 {
-            return Err(WithdrawError::EmptyPool);
-        }
-        if lp_amount > self.total_lp_supply {
-            return Err(WithdrawError::InsufficientLiquidity);
-        }
-
-        // Proportional amounts from current reserves.
-        let amount_a = lp_amount
-            .checked_mul(self.reserve_a)
-            .ok_or(WithdrawError::Overflow)?
-            / self.total_lp_supply;
-        let amount_b = lp_amount
-            .checked_mul(self.reserve_b)
-            .ok_or(WithdrawError::Overflow)?
-            / self.total_lp_supply;
-
-        // Decrement reserves and LP supply only after all checks pass.
-        self.reserve_a -= amount_a;
-        self.reserve_b -= amount_b;
-        self.total_lp_supply -= lp_amount;
-
-        Ok((amount_a, amount_b))
-    }
-
-    /// Compute the output amount for swapping `amount_in` of the input token
-    /// using the constant product formula `x * y = k` (issue #1507).
-    ///
-    /// The swap fee (in basis points, e.g. `30` = 0.30%) is deducted from the
-    /// input before the formula is applied:
-    ///
-    /// ```text
-    /// amount_in_after_fee = amount_in * (10_000 - fee_bps) / 10_000
-    /// amount_out = reserve_out * amount_in_after_fee
-    ///            / (reserve_in + amount_in_after_fee)
-    /// ```
-    ///
-    /// `reserve_in` is the reserve of the token being sold and `reserve_out`
-    /// the reserve of the token being bought. Returns an error for zero input,
-    /// zero liquidity, 
+    /// The returned amounts are comp
