@@ -2,7 +2,7 @@
 
 #![no_std]
 
-use soroban_sdk::{contracttype, token, Address, Env, Vec};
+use soroban_sdk::{contracttype, symbol_short, token, Address, Env, Vec};
 
 /// Maximum number of holdings returned in a single page.
 pub const MAX_HOLDINGS_PAGE_SIZE: u32 = 50;
@@ -97,6 +97,15 @@ pub enum SwapError {
     SlippageExceeded,
 }
 
+/// Event schema emitted by this module.
+///
+/// - `swap`: topics `(symbol_short!("swap"), token_in, token_out)` with data
+///   `(amount_in, amount_out)`.
+/// - `add_liquidity`: topics `(symbol_short!("add_liquidity"), token_a, token_b)`
+///   with data `(amount_a, amount_b)`.
+/// - `remove_liquidity`: topics `(symbol_short!("remove_liquidity"), token_a, token_b)`
+///   with data `(amount_a, amount_b)`.
+///
 /// Executes a token swap: pulls `amount` of `token_in` from `from` and sends
 /// `amount_out` of `token_out` to `to`.
 ///
@@ -131,9 +140,97 @@ pub fn swap(
     token_out_client.transfer(&env.current_contract_address(), to, &amount_out);
 
     env.events().publish(
-        (soroban_sdk::symbol_short!("swap"), from.clone()),
-        (token_in.clone(), token_out.clone(), amount, amount_out),
+        (symbol_short!("swap"), token_in.clone(), token_out.clone()),
+        (amount, amount_out),
     );
 
     Ok(amount_out)
+}
+
+/// Emits an `add_liquidity` event for the given token pair and amounts.
+pub fn emit_add_liquidity(
+    env: &Env,
+    token_a: &Address,
+    token_b: &Address,
+    amount_a: i128,
+    amount_b: i128,
+) {
+    env.events().publish(
+        (symbol_short!("add_liquidity"), token_a.clone(), token_b.clone()),
+        (amount_a, amount_b),
+    );
+}
+
+/// Emits a `remove_liquidity` event for the given token pair and amounts.
+pub fn emit_remove_liquidity(
+    env: &Env,
+    token_a: &Address,
+    token_b: &Address,
+    amount_a: i128,
+    amount_b: i128,
+) {
+    env.events().publish(
+        (symbol_short!("remove_liquidity"), token_a.clone(), token_b.clone()),
+        (amount_a, amount_b),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::testutils::Events;
+    use soroban_sdk::{symbol_short, Env};
+
+    #[test]
+    fn swap_emits_event() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let contract_id = env.register_contract(None, DummyContract);
+        let token_in = env.register_stellar_asset_contract(Address::generate(&env));
+        let token_out = env.register_stellar_asset_contract(Address::generate(&env));
+        let from = Address::generate(&env);
+        let to = Address::generate(&env);
+
+        let token_in_client = token::StellarAssetClient::new(&env, &token_in);
+        token_in_client.mint(&from, &1_000);
+        let token_out_client = token::StellarAssetClient::new(&env, &token_out);
+        token_out_client.mint(&contract_id, &1_000);
+
+        env.as_contract(&contract_id, || {
+            swap(&env, &from, &to, &token_in, &token_out, 100, 90, 90).unwrap();
+        });
+
+        let events = env.events().all();
+        assert!(events.iter().any(|(_, topics, _)| {
+            topics.len() == 3 && topics.get(0) == Some(symbol_short!("swap").into())
+        }));
+    }
+
+    #[test]
+    fn liquidity_events_emitted() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, DummyContract);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            emit_add_liquidity(&env, &token_a, &token_b, 10, 20);
+            emit_remove_liquidity(&env, &token_a, &token_b, 5, 10);
+        });
+
+        let events = env.events().all();
+        assert!(events.iter().any(|(_, topics, _)| {
+            topics.len() == 3 && topics.get(0) == Some(symbol_short!("add_liquidity").into())
+        }));
+        assert!(events.iter().any(|(_, topics, _)| {
+            topics.len() == 3 && topics.get(0) == Some(symbol_short!("remove_liquidity").into())
+        }));
+    }
+
+    #[soroban_sdk::contract]
+    struct DummyContract;
+
+    #[soroban_sdk::contractimpl]
+    impl DummyContract {}
 }

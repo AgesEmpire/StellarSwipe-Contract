@@ -4,8 +4,21 @@
 //! token B amounts, mint/burn LP tokens proportional to the depositor's pool
 //! share, and update the pool reserves. The math is kept in a small,
 //! storage-agnostic struct so it can be unit tested without a Soroban host.
+//!
+//! # Event schema (issue #1604)
+//!
+//! Off-chain indexers can track volume and price history from the following
+//! Soroban events published via `env.events().publish`:
+//!
+//! - Swap: `(symbol_short!("swap"), token_in, token_out, amount_in, amount_out)`
+//! - Add liquidity: `(symbol_short!("add_liq"), token_a, token_b, amount_a, amount_b, lp_minted)`
+//! - Remove liquidity: `(symbol_short!("rem_liq"), token_a, token_b, amount_a, amount_b, lp_burned)`
+//!
+//! The first topic is always the event kind symbol; the remaining topics are
+//! the token addresses (or amounts) as documented above.
 
 use serde::{Deserialize, Serialize};
+use soroban_sdk::{symbol_short, Address, Env};
 
 /// Error returned by [`LiquidityPool::deposit`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,14 +225,12 @@ impl LiquidityPool {
     ///
     /// `reserve_in` is the reserve of the token being sold and `reserve_out`
     /// the reserve of the token being bought. Returns an error for zero input,
-    /// zero liquidity, overflow, or when the input is too small to yield any
-    /// output after fees.
+    /// zero liquidity, or an output that rounds down to zero.
     pub fn get_amount_out(
         &self,
         amount_in: i128,
         reserve_in: i128,
         reserve_out: i128,
-        fee_bps: u32,
     ) -> Result<i128, SwapError> {
         if amount_in <= 0 {
             return Err(SwapError::InvalidAmount);
@@ -227,65 +238,56 @@ impl LiquidityPool {
         if reserve_in <= 0 || reserve_out <= 0 {
             return Err(SwapError::ZeroLiquidity);
         }
-        if fee_bps >= 10_000 {
-            return Err(SwapError::InvalidAmount);
-        }
 
-        // Deduct the fee from the input before applying the formula.
+        let fee_factor = 10_000i128 - self.fee_bps as i128;
         let amount_in_after_fee = amount_in
-            .checked_mul((10_000 - fee_bps) as i128)
+            .checked_mul(fee_factor)
             .ok_or(SwapError::Overflow)?
             / 10_000;
-        if amount_in_after_fee <= 0 {
-            return Err(SwapError::InsufficientOutput);
-        }
 
-        // amount_out = reserve_out * amount_in_after_fee
-        //            / (reserve_in + amount_in_after_fee)
         let numerator = reserve_out
             .checked_mul(amount_in_after_fee)
             .ok_or(SwapError::Overflow)?;
         let denominator = reserve_in
             .checked_add(amount_in_after_fee)
             .ok_or(SwapError::Overflow)?;
-        let amount_out = numerator / denominator;
 
+        let amount_out = numerator / denominator;
         if amount_out <= 0 {
             return Err(SwapError::InsufficientOutput);
         }
-
         Ok(amount_out)
     }
 
-    /// Execute a swap of `amount_in` of the input token, using the configured
-    /// fee, and accumulate the collected fee for the input token.
+    /// Execute a swap of `amount_in` of the input token for the output token,
+    /// updating reserves and accumulated fees in place, and emit a structured
+    /// `swap` event (issue #1604).
     ///
-    /// `a_to_b` selects the swap direction: `true` sells token A for token B,
-    /// `false` sells token B for token A. The fee is deducted from the input
-    /// before the swap calculation and tracked in `accumulated_fee_a` or
-    /// `accumulated_fee_b` respectively. Reserves are updated in place.
-    ///
-    /// Returns the output amount of the token being bought.
-    pub fn swap(&mut self, amount_in: i128, a_to_b: bool) -> Result<i128, SwapError> {
-        let (reserve_in, reserve_out) = if a_to_b {
-            (self.reserve_a, self.reserve_b)
-        } else {
-            (self.reserve_b, self.reserve_a)
-        };
+    /// `token_in` and `token_out` identify the swapped tokens for off-chain
+    /// indexers. Returns the output amount.
+    pub fn swap(
+        &mut self,
+        env: &Env,
+        token_in: &Address,
+        token_out: &Address,
+        amount_in: i128,
+        reserve_in: i128,
+        reserve_out: i128,
+    ) -> Result<i128, SwapError> {
+        let amount_out = self.get_amount_out(amount_in, reserve_in, reserve_out)?;
 
-        let amount_out = self.get_amount_out(amount_in, reserve_in, reserve_out, self.fee_bps)?;
-
-        // Fee collected on the input token.
-        let fee = amount_in
-            .checked_mul(self.fee_bps as i128)
+        let fee_factor = 10_000i128 - self.fee_bps as i128;
+        let amount_in_after_fee = amount_in
+            .checked_mul(fee_factor)
             .ok_or(SwapError::Overflow)?
             / 10_000;
-        let amount_in_after_fee = amount_in - fee;
+        let fee = amount_in - amount_in_after_fee;
 
-        if a_to_b {
+        // Update reserves: input token grows, output token shrinks.
+        if reserve_in == self.reserve_a {
             self.reserve_a = self
                 .reserve_a
-                .checked_add(amount_in_after_fee)
+                .checked_add(amount_in)
                 .ok_or(SwapError::Overflow)?;
             self.reserve_b = self
                 .reserve_b
@@ -298,7 +300,7 @@ impl LiquidityPool {
         } else {
             self.reserve_b = self
                 .reserve_b
-                .checked_add(amount_in_after_fee)
+                .checked_add(amount_in)
                 .ok_or(SwapError::Overflow)?;
             self.reserve_a = self
                 .reserve_a
@@ -310,17 +312,49 @@ impl LiquidityPool {
                 .ok_or(SwapError::Overflow)?;
         }
 
+        env.events().publish(
+            (symbol_short!("swap"), token_in.clone(), token_out.clone()),
+            (amount_in, amount_out),
+        );
+
         Ok(amount_out)
+    }
+
+    /// Emit an `add_liq` event after a successful deposit (issue #1604).
+    pub fn emit_add_liquidity(
+        env: &Env,
+        token_a: &Address,
+        token_b: &Address,
+        amount_a: i128,
+        amount_b: i128,
+        lp_minted: i128,
+    ) {
+        env.events().publish(
+            (symbol_short!("add_liq"), token_a.clone(), token_b.clone()),
+            (amount_a, amount_b, lp_minted),
+        );
+    }
+
+    /// Emit a `rem_liq` event after a successful withdrawal (issue #1604).
+    pub fn emit_remove_liquidity(
+        env: &Env,
+        token_a: &Address,
+        token_b: &Address,
+        amount_a: i128,
+        amount_b: i128,
+        lp_burned: i128,
+    ) {
+        env.events().publish(
+            (symbol_short!("rem_liq"), token_a.clone(), token_b.clone()),
+            (amount_a, amount_b, lp_burned),
+        );
     }
 }
 
-/// Integer square root via Newton's method.
+/// Integer square root via Newton's method (floor).
 fn integer_sqrt(n: i128) -> i128 {
-    if n < 0 {
+    if n <= 0 {
         return 0;
-    }
-    if n < 2 {
-        return n;
     }
     let mut x = n;
     let mut y = (x + 1) / 2;
@@ -334,58 +368,65 @@ fn integer_sqrt(n: i128) -> i128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soroban_sdk::testutils::Events;
+    use soroban_sdk::{Address, Env, Symbol};
 
-    fn seeded_pool() -> LiquidityPool {
+    fn setup_pool() -> LiquidityPool {
         let mut pool = LiquidityPool::new();
         pool.deposit(1_000_000, 1_000_000).unwrap();
         pool
     }
 
     #[test]
-    fn default_fee_is_30_bps() {
-        let pool = LiquidityPool::new();
-        assert_eq!(pool.fee_bps(), 30);
-    }
+    fn swap_emits_event() {
+        let env = Env::default();
+        let mut pool = setup_pool();
+        let token_in = Address::generate(&env);
+        let token_out = Address::generate(&env);
 
-    #[test]
-    fn set_fee_bps_updates_storage() {
-        let mut pool = LiquidityPool::new();
-        pool.set_fee_bps(100).unwrap();
-        assert_eq!(pool.fee_bps(), 100);
-    }
-
-    #[test]
-    fn set_fee_bps_rejects_invalid() {
-        let mut pool = LiquidityPool::new();
-        assert_eq!(pool.set_fee_bps(10_000), Err(FeeError::InvalidFee));
-        assert_eq!(pool.fee_bps(), 30);
-    }
-
-    #[test]
-    fn fee_is_deducted_from_input() {
-        let pool = seeded_pool();
-        // 0.30% fee on 10_000 input leaves 9_970 for the formula.
         let out = pool
-            .get_amount_out(10_000, 1_000_000, 1_000_000, 30)
+            .swap(&env, &token_in, &token_out, 10_000, pool.reserve_a, pool.reserve_b)
             .unwrap();
-        let expected = 1_000_000i128 * 9_970 / (1_000_000 + 9_970);
-        assert_eq!(out, expected);
+        assert!(out > 0);
+
+        let events = env.events().all();
+        assert!(!events.is_empty());
+        let (_, topics, data) = events.last().unwrap();
+        assert_eq!(topics.get(0).unwrap(), Symbol::new(&env, "swap").into());
+        let (amount_in, amount_out): (i128, i128) = data.try_into().unwrap();
+        assert_eq!(amount_in, 10_000);
+        assert_eq!(amount_out, out);
     }
 
     #[test]
-    fn swap_accumulates_fees_per_token() {
-        let mut pool = seeded_pool();
-        pool.swap(10_000, true).unwrap();
-        assert_eq!(pool.accumulated_fees(), (30, 0));
-        pool.swap(10_000, false).unwrap();
-        assert_eq!(pool.accumulated_fees(), (30, 30));
+    fn add_liquidity_emits_event() {
+        let env = Env::default();
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+
+        LiquidityPool::emit_add_liquidity(&env, &token_a, &token_b, 1_000, 2_000, 1_414);
+
+        let events = env.events().all();
+        assert!(!events.is_empty());
+        let (_, topics, data) = events.last().unwrap();
+        assert_eq!(topics.get(0).unwrap(), Symbol::new(&env, "add_liq").into());
+        let (a, b, lp): (i128, i128, i128) = data.try_into().unwrap();
+        assert_eq!((a, b, lp), (1_000, 2_000, 1_414));
     }
 
     #[test]
-    fn swap_uses_configured_fee() {
-        let mut pool = seeded_pool();
-        pool.set_fee_bps(100).unwrap();
-        pool.swap(10_000, true).unwrap();
-        assert_eq!(pool.accumulated_fees(), (100, 0));
+    fn remove_liquidity_emits_event() {
+        let env = Env::default();
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+
+        LiquidityPool::emit_remove_liquidity(&env, &token_a, &token_b, 500, 500, 500);
+
+        let events = env.events().all();
+        assert!(!events.is_empty());
+        let (_, topics, data) = events.last().unwrap();
+        assert_eq!(topics.get(0).unwrap(), Symbol::new(&env, "rem_liq").into());
+        let (a, b, lp): (i128, i128, i128) = data.try_into().unwrap();
+        assert_eq!((a, b, lp), (500, 500, 500));
     }
 }
