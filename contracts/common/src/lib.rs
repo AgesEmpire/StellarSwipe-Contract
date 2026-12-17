@@ -2,10 +2,16 @@
 
 #![no_std]
 
-use soroban_sdk::{contracttype, token, Address, Env, Vec};
+use soroban_sdk::{contracttype, symbol_short, token, Address, Env, String, Vec};
 
 /// Maximum number of holdings returned in a single page.
 pub const MAX_HOLDINGS_PAGE_SIZE: u32 = 50;
+
+/// Storage key for the current contract version.
+const VERSION_KEY: soroban_sdk::Symbol = symbol_short!("version");
+
+/// Storage key for the version changelog.
+const CHANGELOG_KEY: soroban_sdk::Symbol = symbol_short!("changelog");
 
 /// A single portfolio holding keyed by its canonical asset address.
 #[contracttype]
@@ -29,6 +35,16 @@ pub struct HoldingsPage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HoldingsPageError {
     InvalidPageSize,
+}
+
+/// A single entry in the contract version changelog.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VersionEntry {
+    /// Semantic version string (e.g. "1.2.3").
+    pub version: String,
+    /// Ledger timestamp at which the version was recorded.
+    pub timestamp: u64,
 }
 
 /// Returns the effective page size, capped at [`MAX_HOLDINGS_PAGE_SIZE`].
@@ -88,6 +104,47 @@ pub fn paginate_holdings(
     })
 }
 
+/// Returns the current semantic version string from persistent storage.
+///
+/// Returns an empty string if no version has been recorded yet.
+pub fn get_version(env: &Env) -> String {
+    env.storage()
+        .persistent()
+        .get(&VERSION_KEY)
+        .unwrap_or_else(|| String::from_str(env, ""))
+}
+
+/// Updates the stored contract version and appends an entry to the changelog.
+///
+/// The changelog entry records the new version together with the current
+/// ledger timestamp. Returns the updated changelog.
+pub fn upgrade(env: &Env, new_version: String) -> Vec<VersionEntry> {
+    env.storage().persistent().set(&VERSION_KEY, &new_version);
+
+    let mut changelog: Vec<VersionEntry> = env
+        .storage()
+        .persistent()
+        .get(&CHANGELOG_KEY)
+        .unwrap_or_else(|| Vec::new(env));
+
+    changelog.push_back(VersionEntry {
+        version: new_version,
+        timestamp: env.ledger().timestamp(),
+    });
+
+    env.storage().persistent().set(&CHANGELOG_KEY, &changelog);
+
+    changelog
+}
+
+/// Returns the full version changelog from persistent storage.
+pub fn get_changelog(env: &Env) -> Vec<VersionEntry> {
+    env.storage()
+        .persistent()
+        .get(&CHANGELOG_KEY)
+        .unwrap_or_else(|| Vec::new(env))
+}
+
 /// Error returned when a token swap cannot be completed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SwapError {
@@ -136,4 +193,35 @@ pub fn swap(
     );
 
     Ok(amount_out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::testutils::Ledger;
+
+    #[test]
+    fn upgrade_updates_version_and_appends_changelog() {
+        let env = Env::default();
+        env.ledger().set_timestamp(1_000);
+
+        assert_eq!(get_version(&env), String::from_str(&env, ""));
+        assert_eq!(get_changelog(&env).len(), 0);
+
+        let v1 = String::from_str(&env, "1.0.0");
+        upgrade(&env, v1.clone());
+        assert_eq!(get_version(&env), v1);
+
+        env.ledger().set_timestamp(2_000);
+        let v2 = String::from_str(&env, "1.1.0");
+        upgrade(&env, v2.clone());
+        assert_eq!(get_version(&env), v2);
+
+        let changelog = get_changelog(&env);
+        assert_eq!(changelog.len(), 2);
+        assert_eq!(changelog.get(0).unwrap().version, v1);
+        assert_eq!(changelog.get(0).unwrap().timestamp, 1_000);
+        assert_eq!(changelog.get(1).unwrap().version, v2);
+        assert_eq!(changelog.get(1).unwrap().timestamp, 2_000);
+    }
 }
