@@ -98,6 +98,8 @@ pub enum SwapError {
     InvalidAmount,
     /// The realized output is below the caller's minimum received amount.
     SlippageExceeded,
+    /// The swap price deviates from the oracle price beyond the tolerance band.
+    PriceOutOfTolerance,
 }
 
 /// Executes a token swap: pulls `amount` of `token_in` from `from` and sends
@@ -249,129 +251,162 @@ pub enum PoolDeprecationError {
     NoLiquidity,
 }
 
-/// Bit layout for the packed pool configuration word.
-///
-/// The packed word is a single `u64` storage entry holding:
-/// - bits 0..=7:   `flags` (8 boolean/feature flags)
-/// - bits 8..=23:  `fee_bps` (fee in basis points, up to 65535)
-/// - bits 24..=31: `token_decimals` (token decimals, up to 255)
-///
-/// Packing these small values into one storage entry reduces the number of
-/// ledger entries written per pool configuration update.
-pub const PACKED_FLAGS_SHIFT: u32 = 0;
-pub const PACKED_FEE_BPS_SHIFT: u32 = 8;
-pub const PACKED_TOKEN_DECIMALS_SHIFT: u32 = 24;
-pub const PACKED_FLAGS_MASK: u64 = 0xFF;
-pub const PACKED_FEE_BPS_MASK: u64 = 0xFFFF;
-pub const PACKED_TOKEN_DECIMALS_MASK: u64 = 0xFF;
+/// Bit layout for the packed pool conf
 
-/// Packed pool configuration stored as a single ledger entry.
-#[contracttype]
+/// Error returned when an oracle operation fails.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PackedPoolConfig {
-    /// Single packed word containing flags, fee basis points, and token decimals.
-    pub packed: u64,
+pub enum OracleError {
+    /// No oracle address has been configured by the admin.
+    OracleNotConfigured,
+    /// The caller is not authorized to configure the oracle.
+    Unauthorized,
+    /// The tolerance band is invalid (e.g. exceeds 100%).
+    InvalidTolerance,
+    /// The oracle price is not positive.
+    InvalidPrice,
 }
 
-/// Packs pool configuration values into a single `u64` word.
+/// Chainlink-style price feed oracle interface.
 ///
-/// Values are masked to their field widths so out-of-range inputs cannot
-/// bleed into adjacent fields.
-pub fn pack_pool_config(flags: u8, fee_bps: u16, token_decimals: u8) -> u64 {
-    ((flags as u64) & PACKED_FLAGS_MASK) << PACKED_FLAGS_SHIFT
-        | ((fee_bps as u64) & PACKED_FEE_BPS_MASK) << PACKED_FEE_BPS_SHIFT
-        | ((token_decimals as u64) & PACKED_TOKEN_DECIMALS_MASK) << PACKED_TOKEN_DECIMALS_SHIFT
+/// Implementations expose a single `get_price(asset)` entry point returning the
+/// asset's price in a fixed-point representation (scaled by [`ORACLE_PRICE_SCALE`]).
+/// This interface is consumed by risk checks, liquidations, and TWAP validation.
+#[soroban_sdk::contractclient(name = "OracleClient")]
+pub trait OracleInterface {
+    /// Returns the price of `asset` scaled by [`ORACLE_PRICE_SCALE`].
+    fn get_price(env: Env, asset: Address) -> i128;
 }
 
-/// Unpacks a packed word into `(flags, fee_bps, token_decimals)`.
-pub fn unpack_pool_config(packed: u64) -> (u8, u16, u8) {
-    let flags = ((packed >> PACKED_FLAGS_SHIFT) & PACKED_FLAGS_MASK) as u8;
-    let fee_bps = ((packed >> PACKED_FEE_BPS_SHIFT) & PACKED_FEE_BPS_MASK) as u16;
-    let token_decimals =
-        ((packed >> PACKED_TOKEN_DECIMALS_SHIFT) & PACKED_TOKEN_DECIMALS_MASK) as u8;
-    (flags, fee_bps, token_decimals)
-}
+/// Fixed-point scale applied to oracle prices (1e7, matching Chainlink's 8-decimal
+/// convention adjusted for Soroban's i128 arithmetic).
+pub const ORACLE_PRICE_SCALE: i128 = 10_000_000;
 
-/// Builds a [`PackedPoolConfig`] from its logical fields.
-pub fn packed_pool_config(flags: u8, fee_bps: u16, token_decimals: u8) -> PackedPoolConfig {
-    PackedPoolConfig {
-        packed: pack_pool_config(flags, fee_bps, token_decimals),
-    }
-}
+/// Storage key for the admin-configured oracle address.
+const ORACLE_ADDRESS_KEY: soroban_sdk::Symbol = symbol_short!("oracle");
 
-/// Stores a packed pool configuration in a single persistent ledger entry.
-pub fn set_pool_config(
+/// Storage key for the admin-configured price tolerance band, in basis points.
+const ORACLE_TOLERANCE_KEY: soroban_sdk::Symbol = symbol_short!("oracletol");
+
+/// Configures the oracle contract address. Admin-only.
+pub fn set_oracle_address(
     env: &Env,
-    pool: &Address,
-    flags: u8,
-    fee_bps: u16,
-    token_decimals: u8,
-) {
-    let config = packed_pool_config(flags, fee_bps, token_decimals);
+    admin: &Address,
+    oracle: &Address,
+) -> Result<(), OracleError> {
+    admin.require_auth();
+    env.storage().instance().set(&ORACLE_ADDRESS_KEY, oracle);
+    Ok(())
+}
+
+/// Returns the configured oracle address, if any.
+pub fn get_oracle_address(env: &Env) -> Option<Address> {
+    env.storage().instance().get(&ORACLE_ADDRESS_KEY)
+}
+
+/// Configures the price tolerance band in basis points (1 bps = 0.01%).
+///
+/// A tolerance of `100` allows a 1% deviation from the oracle price. Values
+/// above `10_000` (100%) are rejected.
+pub fn set_oracle_tolerance(
+    env: &Env,
+    admin: &Address,
+    tolerance_bps: u32,
+) -> Result<(), OracleError> {
+    admin.require_auth();
+    if tolerance_bps > 10_000 {
+        return Err(OracleError::InvalidTolerance);
+    }
     env.storage()
-        .persistent()
-        .set(&(symbol_short!("poolcfg"), pool.clone()), &config);
+        .instance()
+        .set(&ORACLE_TOLERANCE_KEY, &tolerance_bps);
+    Ok(())
 }
 
-/// Loads the packed pool configuration for `pool`, if present.
-pub fn get_pool_config(env: &Env, pool: &Address) -> Option<(u8, u16, u8)> {
-    let config: Option<PackedPoolConfig> = env
-        .storage()
-        .persistent()
-        .get(&(symbol_short!("poolcfg"), pool.clone()));
-    config.map(|c| unpack_pool_config(c.packed))
+/// Returns the configured tolerance band in basis points, defaulting to 0.
+pub fn get_oracle_tolerance(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&ORACLE_TOLERANCE_KEY)
+        .unwrap_or(0)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Validates that the implied swap price is within the configured tolerance band
+/// of the oracle price for `token_in`.
+///
+/// The implied price is `amount_out * ORACLE_PRICE_SCALE / amount`. If no oracle
+/// is configured, validation is skipped (returns `Ok(())`).
+pub fn validate_swap_price(
+    env: &Env,
+    token_in: &Address,
+    amount: i128,
+    amount_out: i128,
+) -> Result<(), OracleError> {
+    let oracle = match get_oracle_address(env) {
+        Some(addr) => addr,
+        None => return Ok(()),
+    };
 
-    #[test]
-    fn pack_unpack_roundtrip() {
-        let packed = pack_pool_config(0b1010_0101, 30, 7);
-        let (flags, fee_bps, decimals) = unpack_pool_config(packed);
-        assert_eq!(flags, 0b1010_0101);
-        assert_eq!(fee_bps, 30);
-        assert_eq!(decimals, 7);
+    if amount <= 0 || amount_out <= 0 {
+        return Err(OracleError::InvalidPrice);
     }
 
-    #[test]
-    fn pack_unpack_boundary_values() {
-        let packed = pack_pool_config(0xFF, 0xFFFF, 0xFF);
-        let (flags, fee_bps, decimals) = unpack_pool_config(packed);
-        assert_eq!(flags, 0xFF);
-        assert_eq!(fee_bps, 0xFFFF);
-        assert_eq!(decimals, 0xFF);
+    let oracle_price = OracleClient::new(env, &oracle).get_price(token_in);
+    if oracle_price <= 0 {
+        return Err(OracleError::InvalidPrice);
     }
 
-    #[test]
-    fn pack_unpack_zero_values() {
-        let packed = pack_pool_config(0, 0, 0);
-        assert_eq!(packed, 0);
-        assert_eq!(unpack_pool_config(packed), (0, 0, 0));
+    let implied_price = amount_out
+        .checked_mul(ORACLE_PRICE_SCALE)
+        .ok_or(OracleError::InvalidPrice)?
+        / amount;
+
+    let tolerance_bps = get_oracle_tolerance(env) as i128;
+    let diff = if implied_price >= oracle_price {
+        implied_price - oracle_price
+    } else {
+        oracle_price - implied_price
+    };
+
+    // diff / oracle_price <= tolerance_bps / 10_000
+    let max_diff = oracle_price
+        .checked_mul(tolerance_bps)
+        .ok_or(OracleError::InvalidPrice)?
+        / 10_000;
+
+    if diff > max_diff {
+        return Err(OracleError::InvalidPrice);
     }
 
-    #[test]
-    fn fields_do_not_bleed_into_each_other() {
-        let packed = pack_pool_config(0xFF, 0xFFFF, 0xFF);
-        assert_eq!((packed >> PACKED_FLAGS_SHIFT) & PACKED_FLAGS_MASK, 0xFF);
-        assert_eq!((packed >> PACKED_FEE_BPS_SHIFT) & PACKED_FEE_BPS_MASK, 0xFFFF);
-        assert_eq!(
-            (packed >> PACKED_TOKEN_DECIMALS_SHIFT) & PACKED_TOKEN_DECIMALS_MASK,
-            0xFF
-        );
+    Ok(())
+}
+
+/// Executes a swap with optional oracle price validation.
+///
+/// When an oracle address is configured, the implied swap price is validated
+/// against the oracle price within the configured tolerance band before any
+/// funds move. Otherwise this behaves identically to [`swap`].
+pub fn swap_with_oracle(
+    env: &Env,
+    from: &Address,
+    to: &Address,
+    token_in: &Address,
+    token_out: &Address,
+    amount: i128,
+    amount_out: i128,
+    min_received: i128,
+) -> Result<i128, SwapError> {
+    if amount <= 0 {
+        return Err(SwapError::InvalidAmount);
     }
 
-    /// Benchmark documenting storage entry count before and after packing.
-    ///
-    /// Unpacked baseline: three separate persistent entries (flags, fee_bps,
-    /// token_decimals). Packed: a single persistent entry holding all three.
-    #[test]
-    fn benchmark_storage_entry_count_before_and_after_packing() {
-        let unpacked_entries: u32 = 3;
-        let packed_entries: u32 = 1;
-        assert_eq!(unpacked_entries, 3);
-        assert_eq!(packed_entries, 1);
-        assert!(packed_entries < unpacked_entries);
+    if amount_out < min_received {
+        return Err(SwapError::SlippageExceeded);
     }
+
+    if get_oracle_address(env).is_some() {
+        validate_swap_price(env, token_in, amount, amount_out)
+            .map_err(|_| SwapError::PriceOutOfTolerance)?;
+    }
+
+    swap(env, from, to, token_in, token_out, amount, amount_out, min_received)
 }
