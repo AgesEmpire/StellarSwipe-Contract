@@ -215,78 +215,269 @@ impl LiquidityPool {
     }
 
     /// Accrue rewards for `base_reward` at `current_ledger`, applying the
-    /// boost multiplier for locked positions (issue #1586).
+    /// boost multiplier for locked positions
     pub fn accrue_reward(&self, base_reward: i128, current_ledger: u32) -> i128 {
         let boost = self.reward_boost_bps(current_ledger) as i128;
         base_reward.saturating_mul(boost) / 10_000
     }
 
-    /// Deposit `amount_a` of token A and `amount_b` of token B, minting LP
-    /// tokens proportional to the depositor's share of the pool.
-    ///
-    /// For the first deposit the minted LP tokens equal the geometric mean of
-    /// the two amounts (`sqrt(amount_a * amount_b)`), establishing the initial
-    /// share. Subsequent deposits mint LP tokens proportional to the smaller
-    /// of the two ratios relative to the existing reserves, so a depositor can
-    /// never gain more than their fair share. Reserves and the LP supply are
-    /// updated in place on success.
-    ///
-    /// Amounts are normalized to [`INTERNAL_DECIMALS`] before the AMM math so
-    /// mixed-decimal pools (e.g. USDC 6 vs XLM 7) are handled correctly.
-    ///
-    /// Returns the number of LP tokens minted.
+    /// Compute the output amount for a swap of `amount_in` of the input token
+    /// using the constant-product formula with the configured fee.
+    pub fn get_amount_out(
+        &self,
+        amount_in: i128,
+        reserve_in: i128,
+        reserve_out: i128,
+    ) -> Result<i128, SwapError> {
+        if amount_in <= 0 {
+            return Err(SwapError::InvalidAmount);
+        }
+        if reserve_in <= 0 || reserve_out <= 0 {
+            return Err(SwapError::ZeroLiquidity);
+        }
+        let amount_in_with_fee = amount_in
+            .checked_mul(10_000 - self.fee_bps as i128)
+            .ok_or(SwapError::Overflow)?;
+        let numerator = amount_in_with_fee
+            .checked_mul(reserve_out)
+            .ok_or(SwapError::Overflow)?;
+        let denominator = reserve_in
+            .checked_mul(10_000)
+            .and_then(|v| v.checked_add(amount_in_with_fee))
+            .ok_or(SwapError::Overflow)?;
+        let amount_out = numerator / denominator;
+        if amount_out <= 0 {
+            return Err(SwapError::InsufficientOutput);
+        }
+        Ok(amount_out)
+    }
+
+    /// Apply a swap of `amount_in` of token A for token B, updating reserves
+    /// and accumulated fees. Returns the amount of token B sent out.
+    pub fn swap_a_for_b(&mut self, amount_in: i128) -> Result<i128, SwapError> {
+        let amount_out = self.get_amount_out(amount_in, self.reserve_a, self.reserve_b)?;
+        let fee = amount_in
+            .checked_mul(self.fee_bps as i128)
+            .ok_or(SwapError::Overflow)?
+            / 10_000;
+        self.reserve_a = self
+            .reserve_a
+            .checked_add(amount_in)
+            .ok_or(SwapError::Overflow)?;
+        self.reserve_b = self
+            .reserve_b
+            .checked_sub(amount_out)
+            .ok_or(SwapError::Overflow)?;
+        self.accumulated_fee_a = self
+            .accumulated_fee_a
+            .checked_add(fee)
+            .ok_or(SwapError::Overflow)?;
+        Ok(amount_out)
+    }
+
+    /// Apply a swap of `amount_in` of token B for token A, updating reserves
+    /// and accumulated fees. Returns the amount of token A sent out.
+    pub fn swap_b_for_a(&mut self, amount_in: i128) -> Result<i128, SwapError> {
+        let amount_out = self.get_amount_out(amount_in, self.reserve_b, self.reserve_a)?;
+        let fee = amount_in
+            .checked_mul(self.fee_bps as i128)
+            .ok_or(SwapError::Overflow)?
+            / 10_000;
+        self.reserve_b = self
+            .reserve_b
+            .checked_add(amount_in)
+            .ok_or(SwapError::Overflow)?;
+        self.reserve_a = self
+            .reserve_a
+            .checked_sub(amount_out)
+            .ok_or(SwapError::Overflow)?;
+        self.accumulated_fee_b = self
+            .accumulated_fee_b
+            .checked_add(fee)
+            .ok_or(SwapError::Overflow)?;
+        Ok(amount_out)
+    }
+
+    /// Deposit token A and token B into the pool, minting LP tokens
+    /// proportional to the depositor's share.
     pub fn deposit(&mut self, amount_a: i128, amount_b: i128) -> Result<i128, DepositError> {
         if amount_a <= 0 || amount_b <= 0 {
             return Err(DepositError::InvalidAmount);
         }
-
-        let norm_a = normalize_amount(amount_a, self.decimals_a).ok_or(DepositError::Overflow)?;
-        let norm_b = normalize_amount(amount_b, self.decimals_b).ok_or(DepositError::Overflow)?;
-        let norm_reserve_a = normalize_amount(self.reserve_a, self.decimals_a).ok_or(DepositError::Overflow)?;
-        let norm_reserve_b = normalize_amount(self.reserve_b, self.decimals_b).ok_or(DepositError::Overflow)?;
-
-        let minted = if self.total_lp_supply == 0 {
-            // Initial deposit: LP tokens = sqrt(amount_a * amount_b).
-            let product = norm_a
-                .checked_mul(norm_b)
-                .ok_or(DepositError::Overflow)?;
-            integer_sqrt(product)
-        } else {
-            // Proportional mint: min(amount_a * supply / reserve_a,
-            //                       amount_b * supply / reserve_b).
-            let share_a = norm_a
-                .checked_mul(self.total_lp_supply)
-                .ok_or(DepositError::Overflow)?
-                / norm_reserve_a;
-            let share_b = norm_b
-                .checked_mul(self.total_lp_supply)
-                .ok_or(DepositError::Overflow)?
-                / norm_reserve_b;
-            share_a.min(share_b)
-        };
-
-        if minted <= 0 {
-            return Err(DepositError::ZeroLiquidityMinted);
-        }
-
-        // Update reserves and LP supply only after all checks pass.
-        self.reserve_a = self
+        let new_a = self
             .reserve_a
             .checked_add(amount_a)
             .ok_or(DepositError::Overflow)?;
-        self.reserve_b = self
+        let new_b = self
             .reserve_b
             .checked_add(amount_b)
             .ok_or(DepositError::Overflow)?;
+        let minted = if self.total_lp_supply == 0 {
+            amount_a.checked_add(amount_b).ok_or(DepositError::Overflow)?
+        } else {
+            let share_a = amount_a
+                .checked_mul(self.total_lp_supply)
+                .ok_or(DepositError::Overflow)?
+                / self.reserve_a.max(1);
+            let share_b = amount_b
+                .checked_mul(self.total_lp_supply)
+                .ok_or(DepositError::Overflow)?
+                / self.reserve_b.max(1);
+            share_a.min(share_b)
+        };
+        if minted <= 0 {
+            return Err(DepositError::ZeroLiquidityMinted);
+        }
+        self.reserve_a = new_a;
+        self.reserve_b = new_b;
         self.total_lp_supply = self
             .total_lp_supply
             .checked_add(minted)
             .ok_or(DepositError::Overflow)?;
-
         Ok(minted)
     }
 
-    /// Burn `lp_amount` LP tokens and withdraw the caller's proportional share
-    /// of the pool reserves.
-    ///
-    /// The returned amounts are comp
+    /// Withdraw `lp_amount` LP tokens, returning the proportional reserves.
+    pub fn withdraw(
+        &mut self,
+        lp_amount: i128,
+        current_ledger: u32,
+    ) -> Result<(i128, i128), WithdrawError> {
+        if lp_amount <= 0 {
+            return Err(WithdrawError::InvalidAmount);
+        }
+        if self.total_lp_supply <= 0 {
+            return Err(WithdrawError::EmptyPool);
+        }
+        if lp_amount > self.total_lp_supply {
+            return Err(WithdrawError::InsufficientLiquidity);
+        }
+        if self.locked_amount(current_ledger) > 0 {
+            return Err(WithdrawError::LiquidityLocked);
+        }
+        let out_a = self
+            .reserve_a
+            .checked_mul(lp_amount)
+            .ok_or(WithdrawError::Overflow)?
+            / self.total_lp_supply;
+        let out_b = self
+            .reserve_b
+            .checked_mul(lp_amount)
+            .ok_or(WithdrawError::Overflow)?
+            / self.total_lp_supply;
+        self.reserve_a = self
+            .reserve_a
+            .checked_sub(out_a)
+            .ok_or(WithdrawError::Overflow)?;
+        self.reserve_b = self
+            .reserve_b
+            .checked_sub(out_b)
+            .ok_or(WithdrawError::Overflow)?;
+        self.total_lp_supply = self
+            .total_lp_supply
+            .checked_sub(lp_amount)
+            .ok_or(WithdrawError::Overflow)?;
+        Ok((out_a, out_b))
+    }
+}
+
+#[cfg(test)]
+mod fuzz_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Fixed seed for reproducible fuzz runs in CI (issue #1587).
+    const FUZZ_SEED: u64 = 0x5EED_1587;
+
+    fn fuzz_config() -> ProptestConfig {
+        ProptestConfig {
+            cases: 256,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(FUZZ_SEED),
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn pool_with_liquidity(reserve_a: i128, reserve_b: i128) -> LiquidityPool {
+        let mut pool = LiquidityPool::new();
+        pool.reserve_a = reserve_a;
+        pool.reserve_b = reserve_b;
+        pool.total_lp_supply = reserve_a.saturating_add(reserve_b);
+        pool
+    }
+
+    proptest! {
+        #![proptest_config(fuzz_config())]
+
+        /// The constant-product invariant `x * y = k` must never decrease after
+        /// a swap, and reserves must never go negative (issue #1587).
+        #[test]
+        fn swap_preserves_invariant(
+            reserve_a in 1i128..1_000_000_000i128,
+            reserve_b in 1i128..1_000_000_000i128,
+            amount_in in 1i128..1_000_000_000i128,
+            a_for_b in any::<bool>(),
+        ) {
+            let mut pool = pool_with_liquidity(reserve_a, reserve_b);
+            let k_before = reserve_a.checked_mul(reserve_b).unwrap();
+
+            let result = if a_for_b {
+                pool.swap_a_for_b(amount_in)
+            } else {
+                pool.swap_b_for_a(amount_in)
+            };
+
+            if result.is_ok() {
+                prop_assert!(pool.reserve_a >= 0);
+                prop_assert!(pool.reserve_b >= 0);
+                let k_after = pool.reserve_a.checked_mul(pool.reserve_b).unwrap();
+                prop_assert!(k_after >= k_before);
+            }
+        }
+
+        /// Arbitrary (including negative) inputs must never drive reserves
+        /// below zero (issue #1587).
+        #[test]
+        fn reserves_never_negative(
+            reserve_a in 0i128..1_000_000_000i128,
+            reserve_b in 0i128..1_000_000_000i128,
+            amount_in in -1_000_000_000i128..1_000_000_000i128,
+            a_for_b in any::<bool>(),
+        ) {
+            let mut pool = pool_with_liquidity(reserve_a, reserve_b);
+            let _ = if a_for_b {
+                pool.swap_a_for_b(amount_in)
+            } else {
+                pool.swap_b_for_a(amount_in)
+            };
+            prop_assert!(pool.reserve_a >= 0);
+            prop_assert!(pool.reserve_b >= 0);
+        }
+
+        /// A sequence of arbitrary swaps must keep the invariant intact and
+        /// reserves non-negative throughout (issue #1587).
+        #[test]
+        fn swap_sequence_preserves_invariant(
+            reserve_a in 1i128..1_000_000_000i128,
+            reserve_b in 1i128..1_000_000_000i128,
+            swaps in prop::collection::vec((1i128..1_000_000i128, any::<bool>()), 1..16),
+        ) {
+            let mut pool = pool_with_liquidity(reserve_a, reserve_b);
+            let mut k = reserve_a.checked_mul(reserve_b).unwrap();
+
+            for (amount_in, a_for_b) in swaps {
+                let result = if a_for_b {
+                    pool.swap_a_for_b(amount_in)
+                } else {
+                    pool.swap_b_for_a(amount_in)
+                };
+                if result.is_ok() {
+                    prop_assert!(pool.reserve_a >= 0);
+                    prop_assert!(pool.reserve_b >= 0);
+                    let k_after = pool.reserve_a.checked_mul(pool.reserve_b).unwrap();
+                    prop_assert!(k_after >= k);
+                    k = k_after;
+                }
+            }
+        }
+    }
+}
