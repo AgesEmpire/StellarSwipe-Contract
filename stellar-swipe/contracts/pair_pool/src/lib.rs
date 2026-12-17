@@ -12,6 +12,34 @@ const BPS: i128 = 10_000;
 /// Supported fee tiers: 0.05%, 0.3% and 1%.
 pub const FEE_TIERS: [u32; 3] = [5, 30, 100];
 
+/// Configurable pool fee tiers.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum FeeTier {
+    /// 0.05%
+    FiveBps = 5,
+    /// 0.30%
+    ThirtyBps = 30,
+    /// 1.00%
+    OneHundredBps = 100,
+}
+
+impl FeeTier {
+    pub const fn bps(self) -> u32 {
+        self as u32
+    }
+
+    pub fn from_bps(bps: u32) -> Option<Self> {
+        match bps {
+            5 => Some(Self::FiveBps),
+            30 => Some(Self::ThirtyBps),
+            100 => Some(Self::OneHundredBps),
+            _ => None,
+        }
+    }
+}
+
 /// Ledgers per day at about five seconds per ledger.
 pub const DAY_IN_LEDGERS: u32 = 17_280;
 /// Entries are extended to this many ledgers.

@@ -1,4 +1,4 @@
-use pair_pool::{DataKey, Error, PairPool, PairPoolClient, FEE_TIERS, TTL_EXTEND_TO};
+use pair_pool::{DataKey, Error, FeeTier, PairPool, PairPoolClient, FEE_TIERS, TTL_EXTEND_TO};
 use soroban_sdk::testutils::storage::{Instance as _, Persistent as _};
 use soroban_sdk::testutils::Address as _;
 use soroban_sdk::token::{StellarAssetClient, TokenClient};
@@ -71,4 +71,53 @@ fn ttls_are_extended() {
         let key = DataKey::Shares(user.clone());
         assert_eq!(env.storage().persistent().get_ttl(&key), TTL_EXTEND_TO);
     });
+}
+
+#[test]
+fn fee_tier_enum_maps_and_outputs_match_tiers() {
+    // Enum covers the supported tiers.
+    assert_eq!(FeeTier::FiveBps.bps(), 5);
+    assert_eq!(FeeTier::ThirtyBps.bps(), 30);
+    assert_eq!(FeeTier::OneHundredBps.bps(), 100);
+    assert_eq!(FeeTier::from_bps(5), Some(FeeTier::FiveBps));
+    assert_eq!(FeeTier::from_bps(30), Some(FeeTier::ThirtyBps));
+    assert_eq!(FeeTier::from_bps(100), Some(FeeTier::OneHundredBps));
+    assert_eq!(FeeTier::from_bps(7), None);
+
+    // Each fee tier produces the expected swap output (same inputs, different fee).
+    // Pool: 100_000 / 100_000, swap in 10_000 of token A.
+    // out = reserve_out * net / (reserve_in + net), net = amount_in * (10000-fee)/10000
+    let expected = |fee_bps: u32| -> i128 {
+        let amount_in: i128 = 10_000;
+        let reserve_in: i128 = 100_000;
+        let reserve_out: i128 = 100_000;
+        let net = amount_in * (10_000 - fee_bps as i128) / 10_000;
+        reserve_out * net / (reserve_in + net)
+    };
+
+    for tier in [FeeTier::FiveBps, FeeTier::ThirtyBps, FeeTier::OneHundredBps] {
+        let (_env, pool, user, a, _b) = setup(tier.bps());
+        assert_eq!(pool.fee_bps(), tier.bps());
+        pool.add_liquidity(&user, &100_000, &100_000);
+        let out = pool.swap(&user, &a, &10_000, &0);
+        assert_eq!(out, expected(tier.bps()));
+    }
+
+    // Higher fee => lower output.
+    let out_5 = {
+        let (_e, p, u, a, _b) = setup(5);
+        p.add_liquidity(&u, &100_000, &100_000);
+        p.swap(&u, &a, &10_000, &0)
+    };
+    let out_30 = {
+        let (_e, p, u, a, _b) = setup(30);
+        p.add_liquidity(&u, &100_000, &100_000);
+        p.swap(&u, &a, &10_000, &0)
+    };
+    let out_100 = {
+        let (_e, p, u, a, _b) = setup(100);
+        p.add_liquidity(&u, &100_000, &100_000);
+        p.swap(&u, &a, &10_000, &0)
+    };
+    assert!(out_5 > out_30 && out_30 > out_100);
 }
