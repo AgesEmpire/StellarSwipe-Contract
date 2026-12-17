@@ -22,6 +22,13 @@
 //! Swap and liquidity entry points are protected by a temporary-storage lock.
 //! `lock()` sets the flag at function entry and `unlock()` clears it on exit;
 //! a reentrant call panics with [`ContractError::Reentrant`].
+//!
+//! # Flash loans (issue #1609)
+//!
+//! `flash_loan()` lends tokens to a receiver contract within a single
+//! transaction. The receiver must return the borrowed amount plus a fee
+//! (configured in basis points by the admin) before the call completes, or the
+//! transaction reverts.
 
 use serde::{Deserialize, Serialize};
 use soroban_sdk::{symbol_short, Address, Env};
@@ -77,6 +84,20 @@ pub enum FeeError {
     InvalidFee,
 }
 
+/// Error returned by [`LiquidityPool::flash_loan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlashLoanError {
+    /// The requested loan amount is zero or negative.
+    InvalidAmount,
+    /// The pool does not hold enough of the requested token.
+    InsufficientLiquidity,
+    /// The loan amount or fee would overflow intermediate computations.
+    Overflow,
+    /// The receiver did not restore the borrowed amount plus fee.
+    NotRepaid,
+}
+
 /// Contract-level error returned by guarded entry points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,6 +108,9 @@ pub enum ContractError {
 
 /// Default swap fee in basis points (0.30%).
 pub const DEFAULT_FEE_BPS: u32 = 30;
+
+/// Default flash loan fee in basis points (0.09%).
+pub const DEFAULT_FLASH_LOAN_FEE_BPS: u32 = 9;
 
 /// Acquire the reentrancy lock in temporary storage.
 ///
@@ -122,6 +146,8 @@ pub struct LiquidityPool {
     pub accumulated_fee_a: i128,
     /// Accumulated swap fees collected for token B.
     pub accumulated_fee_b: i128,
+    /// Flash loan fee in basis points (e.g. `9` = 0.09%).
+    pub flash_loan_fee_bps: u32,
 }
 
 impl LiquidityPool {
@@ -129,6 +155,7 @@ impl LiquidityPool {
     pub fn new() -> Self {
         Self {
             fee_bps: DEFAULT_FEE_BPS,
+            flash_loan_fee_bps: DEFAULT_FLASH_LOAN_FEE_BPS,
             ..Self::default()
         }
     }
@@ -146,6 +173,33 @@ impl LiquidityPool {
         }
         self.fee_bps = fee_bps;
         Ok(())
+    }
+
+    /// Return the configured flash loan fee in basis points.
+    pub fn flash_loan_fee_bps(&self) -> u32 {
+        self.flash_loan_fee_bps
+    }
+
+    /// Set the flash loan fee in basis points. Admin-only at the contract
+    /// layer; this storage-agnostic helper validates the value.
+    pub fn set_flash_loan_fee_bps(&mut self, fee_bps: u32) -> Result<(), FeeError> {
+        if fee_bps >= 10_000 {
+            return Err(FeeError::InvalidFee);
+        }
+        self.flash_loan_fee_bps = fee_bps;
+        Ok(())
+    }
+
+    /// Compute the flash loan fee owed for borrowing `amount`.
+    pub fn flash_loan_fee(&self, amount: i128) -> Result<i128, FlashLoanError> {
+        if amount <= 0 {
+            return Err(FlashLoanError::InvalidAmount);
+        }
+        let fee = amount
+            .checked_mul(self.flash_loan_fee_bps as i128)
+            .ok_or(FlashLoanError::Overflow)?
+            / 10_000;
+        Ok(fee)
     }
 
     /// Return the accumulated fees collected for token A and token B.
@@ -213,40 +267,4 @@ impl LiquidityPool {
     /// Burn `lp_amount` LP tokens and withdraw the caller's proportional share
     /// of the pool reserves.
     ///
-    /// The returned amounts are computed from the current reserves:
-    /// `amount_a = lp_amount * reserve_a / total_lp_supply` and likewise for
-    /// token B. Reserves and the LP supply are decremented in place on success.
-    ///
-    /// Returns the `(amount_a, amount_b)` withdrawn from the pool.
-    pub fn withdraw(&mut self, lp_amount: i128) -> Result<(i128, i128), WithdrawError> {
-        if lp_amount <= 0 {
-            return Err(WithdrawError::InvalidAmount);
-        }
-        if self.total_lp_supply == 0 {
-            return Err(WithdrawError::EmptyPool);
-        }
-        if lp_amount > self.total_lp_supply {
-            return Err(WithdrawError::InsufficientLiquidity);
-        }
-
-        // Proportional amounts from current reserves.
-        let amount_a = lp_amount
-            .checked_mul(self.reserve_a)
-            .ok_or(WithdrawError::Overflow)?
-            / self.total_lp_supply;
-        let amount_b = lp_amount
-            .checked_mul(self.reserve_b)
-            .ok_or(WithdrawError::Overflow)?
-            / self.total_lp_supply;
-
-        // Decrement reserves and LP supply only after all checks pass.
-        self.reserve_a -= amount_a;
-        self.reserve_b -= amount_b;
-        self.total_lp_supply -= lp_amount;
-
-        Ok((amount_a, amount_b))
-    }
-
-    /// Compute the output amount for 
-
-/* … truncated 7154 chars — edit only what you need near the top … */
+    /// The returned amo

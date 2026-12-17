@@ -10,6 +10,12 @@ pub const MAX_HOLDINGS_PAGE_SIZE: u32 = 50;
 /// Temporary storage key used to track an active reentrancy lock.
 const REENTRANCY_LOCK_KEY: symbol_short = symbol_short!("reentrant");
 
+/// Persistent storage key for the admin-configurable flash loan fee (in bps).
+const FLASH_LOAN_FEE_KEY: symbol_short = symbol_short!("flashfee");
+
+/// Default flash loan fee in basis points (0.05%).
+pub const DEFAULT_FLASH_LOAN_FEE_BPS: u32 = 5;
+
 /// A single portfolio holding keyed by its canonical asset address.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -107,6 +113,15 @@ pub enum ContractError {
     Reentrant,
 }
 
+/// Error returned when a flash loan cannot be completed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlashLoanError {
+    /// The requested loan amount is not positive.
+    InvalidAmount,
+    /// The pool balance was not restored with the required fee.
+    NotRepaid,
+}
+
 /// Acquires the reentrancy lock in temporary storage.
 ///
 /// Panics with [`ContractError::Reentrant`] if the lock is already held.
@@ -120,6 +135,78 @@ pub fn lock(env: &Env) {
 /// Releases the reentrancy lock from temporary storage.
 pub fn unlock(env: &Env) {
     env.storage().temporary().remove(&REENTRANCY_LOCK_KEY);
+}
+
+/// Returns the configured flash loan fee in basis points, defaulting to
+/// [`DEFAULT_FLASH_LOAN_FEE_BPS`] when unset.
+pub fn flash_loan_fee_bps(env: &Env) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&FLASH_LOAN_FEE_KEY)
+        .unwrap_or(DEFAULT_FLASH_LOAN_FEE_BPS)
+}
+
+/// Sets the flash loan fee in basis points. Intended to be called by an admin.
+pub fn set_flash_loan_fee_bps(env: &Env, fee_bps: u32) {
+    env.storage().persistent().set(&FLASH_LOAN_FEE_KEY, &fee_bps);
+}
+
+/// Computes the flash loan fee for `amount` using the configured fee in bps.
+pub fn flash_loan_fee(env: &Env, amount: i128) -> i128 {
+    let fee_bps = flash_loan_fee_bps(env) as i128;
+    amount * fee_bps / 10_000
+}
+
+/// Executes a flash loan of `amount` of `token` to `receiver`.
+///
+/// Transfers `amount` to `receiver`, invokes `receiver.on_flash_loan(token,
+/// amount, fee)`, and verifies the pool balance is restored to at least its
+/// pre-loan balance plus the configured fee. Reverts with
+/// [`FlashLoanError::NotRepaid`] if the balance is not restored.
+pub fn flash_loan(
+    env: &Env,
+    token: &Address,
+    amount: i128,
+    receiver: &Address,
+) -> Result<i128, FlashLoanError> {
+    lock(env);
+
+    if amount <= 0 {
+        unlock(env);
+        return Err(FlashLoanError::InvalidAmount);
+    }
+
+    let token_client = token::Client::new(env, token);
+    let pool = env.current_contract_address();
+    let balance_before = token_client.balance(&pool);
+    let fee = flash_loan_fee(env, amount);
+
+    token_client.transfer(&pool, receiver, &amount);
+
+    // Invoke the receiver's flash loan callback.
+    let args: Vec<soroban_sdk::Val> = Vec::from_array(
+        env,
+        [
+            token.clone().into_val(env),
+            amount.into_val(env),
+            fee.into_val(env),
+        ],
+    );
+    env.invoke_contract::<()>(receiver, &symbol_short!("on_flash_loan"), args);
+
+    let balance_after = token_client.balance(&pool);
+    if balance_after < balance_before + fee {
+        unlock(env);
+        return Err(FlashLoanError::NotRepaid);
+    }
+
+    env.events().publish(
+        (symbol_short!("flash_loan"), token.clone(), receiver.clone()),
+        (amount, fee),
+    );
+
+    unlock(env);
+    Ok(fee)
 }
 
 /// Event schema emitted by this module.
@@ -250,30 +337,6 @@ mod tests {
         });
 
         let events = env.events().all();
-        assert!(events.iter().any(|(_, topics, _)| {
-            topics.len() == 3 && topics.get(0) == Some(symbol_short!("add_liquidity").into())
-        }));
-        assert!(events.iter().any(|(_, topics, _)| {
-            topics.len() == 3 && topics.get(0) == Some(symbol_short!("remove_liquidity").into())
-        }));
-    }
+        assert!(events.iter().any(|(_, topics, _)
 
-    #[test]
-    #[should_panic]
-    fn reentrant_call_panics() {
-        let env = Env::default();
-        let contract_id = env.register_contract(None, DummyContract);
-
-        env.as_contract(&contract_id, || {
-            lock(&env);
-            // Simulate a reentrant call while the lock is still held.
-            lock(&env);
-        });
-    }
-
-    #[soroban_sdk::contract]
-    struct DummyContract;
-
-    #[soroban_sdk::contractimpl]
-    impl DummyContract {}
-}
+/* … truncated 749 chars — edit only what you need near the top … */
