@@ -1,8 +1,8 @@
 use pair_pool::{DataKey, Error, PairPool, PairPoolClient, FEE_TIERS, TTL_EXTEND_TO};
 use soroban_sdk::testutils::storage::{Instance as _, Persistent as _};
-use soroban_sdk::testutils::{Address as _, Ledger as _};
+use soroban_sdk::testutils::{Address as _, Ledger as _, MockAuth, MockAuthInvoke};
 use soroban_sdk::token::{StellarAssetClient, TokenClient};
-use soroban_sdk::{Address, Env};
+use soroban_sdk::{Address, Env, IntoVal};
 
 fn token(env: &Env, admin: &Address, user: &Address) -> Address {
     let id = env.register_stellar_asset_contract_v2(admin.clone()).address();
@@ -118,4 +118,39 @@ fn liquidity_mining_rewards_accrue_and_claim() {
     // after claim, no pending (same ledger)
     let pending_after = pool.pending_rewards(&user);
     assert_eq!(pending_after, 0);
+}
+
+#[test]
+fn permit_style_offchain_auth_allows_swap_without_separate_approval_tx() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+    let a = token(&env, &admin, &user);
+    let b = token(&env, &admin, &user);
+    let id = env.register(PairPool, (admin, a.clone(), b.clone(), 30u32));
+    let pool = PairPoolClient::new(&env, &id);
+    pool.add_liquidity(&user, &10_000, &10_000);
+
+    // Simulate user-signed off-chain authorization entries (no on-chain approval tx).
+    // The signed payload authorizes the swap and the token transfer sub-invocation.
+    let amount_in: i128 = 1_000;
+    let min_out: i128 = 0;
+    env.mock_auths(&[MockAuth {
+        address: &user,
+        invoke: &MockAuthInvoke {
+            contract: &pool.address,
+            fn_name: "swap",
+            args: (&user, &a, &amount_in, &min_out).into_val(&env),
+            sub_invokes: &[MockAuthInvoke {
+                contract: &a,
+                fn_name: "transfer",
+                args: (&user, &pool.address, &amount_in).into_val(&env),
+                sub_invokes: &[],
+            }],
+        },
+    }]);
+
+    let out = pool.swap(&user, &a, &amount_in, &min_out);
+    assert!(out > 0);
 }
