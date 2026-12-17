@@ -32,6 +32,12 @@ pub enum DataKey {
     MaxPriceImpactBps,
     Oracle,
     MaxOracleDeviationBps,
+    /// Swap fee charged on the input amount, in basis points (default: 0).
+    SwapFeeBps,
+    /// Share of the swap fee credited to a referrer, in basis points (default: 0).
+    ReferralFeeBps,
+    /// Fees owed to `referrer`, denominated in `token`.
+    ReferralFees(Address, Address),
 }
 
 /// Reasons a vault call can fail.
@@ -86,6 +92,8 @@ pub struct SwapParams {
     pub min_out: i128,
 }
 
+mod diag;
+mod metadata;
 mod permit;
 
 #[contract]
@@ -188,6 +196,7 @@ fn do_swap(
     to_token: &Address,
     amount_in: i128,
     min_out: i128,
+    referral: Option<&Address>,
 ) -> Result<i128, VaultError> {
     if amount_in <= 0 || min_out < 0 {
         return Err(VaultError::InvalidAmount);
@@ -197,6 +206,20 @@ fn do_swap(
     }
     require_allowed(env, from_token)?;
     require_allowed(env, to_token)?;
+
+    // The swap fee is taken from the input amount; its configured share is
+    // accrued to the referrer in storage, while the remainder stays in the
+    // pool reserve as LP fee.
+    let fee_bps = env
+        .storage()
+        .instance()
+        .get::<_, u32>(&DataKey::SwapFeeBps)
+        .unwrap_or(0);
+    let fee = amount_in
+        .checked_mul(i128::from(fee_bps))
+        .ok_or(VaultError::Overflow)?
+        / BPS;
+    let swap_amount = amount_in - fee;
 
     let from_key = DataKey::Balance(user.clone(), from_token.clone());
     let from_balance = get_i128(env, &from_key);
@@ -213,10 +236,10 @@ fn do_swap(
     }
 
     let new_reserve_in = reserve_in
-        .checked_add(amount_in)
+        .checked_add(swap_amount)
         .ok_or(VaultError::Overflow)?;
     let amount_out = reserve_out
-        .checked_mul(amount_in)
+        .checked_mul(swap_amount)
         .ok_or(VaultError::Overflow)?
         / new_reserve_in;
     if amount_out <= 0 {
@@ -231,12 +254,26 @@ fn do_swap(
         .instance()
         .get::<_, u32>(&DataKey::MaxPriceImpactBps)
     {
-        let impact = amount_in.checked_mul(BPS).ok_or(VaultError::Overflow)? / new_reserve_in;
+        let impact = swap_amount.checked_mul(BPS).ok_or(VaultError::Overflow)? / new_reserve_in;
         if impact > i128::from(max) {
             return Err(VaultError::PriceImpactTooHigh);
         }
     }
-    check_oracle(env, from_token, to_token, amount_in, amount_out)?;
+    check_oracle(env, from_token, to_token, swap_amount, amount_out)?;
+
+    if let (Some(referrer), true) = (referral, fee > 0) {
+        let referral_bps = env
+            .storage()
+            .instance()
+            .get::<_, u32>(&DataKey::ReferralFeeBps)
+            .unwrap_or(0);
+        let share = fee
+            .checked_mul(i128::from(referral_bps))
+            .ok_or(VaultError::Overflow)?
+            / BPS;
+        let key = DataKey::ReferralFees(referrer.clone(), from_token.clone());
+        set_i128(env, &key, get_i128(env, &key).checked_add(share).ok_or(VaultError::Overflow)?);
+    }
 
     let to_key = DataKey::Balance(user.clone(), to_token.clone());
     let to_balance = get_i128(env, &to_key)
@@ -360,7 +397,85 @@ impl TokenVault {
         min_out: i128,
     ) -> Result<i128, VaultError> {
         user.require_auth();
-        guarded(&env, || do_swap(&env, &user, &from_token, &to_token, amount_in, min_out))
+        guarded(&env, || {
+            do_swap(&env, &user, &from_token, &to_token, amount_in, min_out, None)
+        })
+    }
+
+    /// Swap with an optional referral address (issue #1544). The referrer
+    /// accrues its configured share of the swap fee in persistent storage and
+    /// can withdraw it with `claim_referral_fees`.
+    pub fn swap_with_referral(
+        env: Env,
+        user: Address,
+        from_token: Address,
+        to_token: Address,
+        amount_in: i128,
+        min_out: i128,
+        referral: Option<Address>,
+    ) -> Result<i128, VaultError> {
+        user.require_auth();
+        guarded(&env, || {
+            do_swap(
+                &env,
+                &user,
+                &from_token,
+                &to_token,
+                amount_in,
+                min_out,
+                referral.as_ref(),
+            )
+        })
+    }
+
+    /// Admin: set the total swap fee in basis points charged on swap inputs.
+    pub fn set_swap_fee_bps(env: Env, bps: u32) -> Result<(), VaultError> {
+        admin(&env)?.require_auth();
+        if bps > 10_000 {
+            return Err(VaultError::InvalidConfig);
+        }
+        env.storage().instance().set(&DataKey::SwapFeeBps, &bps);
+        Ok(())
+    }
+
+    /// Admin: set the share of the swap fee (bps) credited to referrers.
+    pub fn set_referral_fee_bps(env: Env, bps: u32) -> Result<(), VaultError> {
+        admin(&env)?.require_auth();
+        if bps > 10_000 {
+            return Err(VaultError::InvalidConfig);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::ReferralFeeBps, &bps);
+        Ok(())
+    }
+
+    /// Accrued, unclaimed referral fees for `referrer` in `token`.
+    pub fn referral_fees(env: Env, referrer: Address, token: Address) -> i128 {
+        get_i128(&env, &DataKey::ReferralFees(referrer, token))
+    }
+
+    /// Pay all accrued fees in `token` to `referrer` and clear the balance.
+    pub fn claim_referral_fees(
+        env: Env,
+        referrer: Address,
+        token: Address,
+    ) -> Result<i128, VaultError> {
+        referrer.require_auth();
+        guarded(&env, || {
+            let key = DataKey::ReferralFees(referrer.clone(), token.clone());
+            let amount = get_i128(&env, &key);
+            if amount <= 0 {
+                return Err(VaultError::InvalidAmount);
+            }
+            set_i128(&env, &key, 0);
+            token::Client::new(&env, &token).transfer(
+                &env.current_contract_address(),
+                &referrer,
+                &amount,
+            );
+            Ok(amount)
+        })
     }
 
     /// Withdraw `amount` of `token` from the caller's vault balance. Not
@@ -438,6 +553,7 @@ impl TokenVault {
                     &s.to_token,
                     s.amount_in,
                     s.min_out,
+                    None,
                 )?);
             }
             Ok(outputs)
