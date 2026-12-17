@@ -2,7 +2,25 @@ use pair_pool::{DataKey, Error, PairPool, PairPoolClient, FEE_TIERS, TTL_EXTEND_
 use soroban_sdk::testutils::storage::{Instance as _, Persistent as _};
 use soroban_sdk::testutils::Address as _;
 use soroban_sdk::token::{StellarAssetClient, TokenClient};
-use soroban_sdk::{Address, Env};
+use soroban_sdk::{contract, contractimpl, Address, Env};
+
+#[contract]
+pub struct MockRouter;
+
+#[contractimpl]
+impl MockRouter {
+    pub fn do_swap(
+        env: Env,
+        pool: Address,
+        token_in: Address,
+        amount_in: i128,
+        min_out: i128,
+    ) -> i128 {
+        let client = PairPoolClient::new(&env, &pool);
+        let caller = env.current_contract_address();
+        client.swap_exact_in(&caller, &token_in, &amount_in, &min_out)
+    }
+}
 
 fn token(env: &Env, admin: &Address, user: &Address) -> Address {
     let id = env.register_stellar_asset_contract_v2(admin.clone()).address();
@@ -133,4 +151,31 @@ fn swap_exact_out_delivers_exact_amount_and_enforces_max_input() {
         pool.try_swap_exact_out(&user, &a, &b, &1_000, &1),
         Err(Ok(Error::SlippageExceeded))
     );
+}
+
+#[test]
+fn swap_exact_in_allows_only_allowlisted_router_contract() {
+    let (env, pool, user, a, b) = setup(30);
+    env.mock_all_auths_allowing_non_root_auth();
+    pool.add_liquidity(&user, &100_000, &100_000);
+
+    let router_id = env.register(MockRouter, ());
+    let router = MockRouterClient::new(&env, &router_id);
+
+    // Fund router contract with token A for the swap.
+    TokenClient::new(&env, &a).transfer(&user, &router_id, &5_000);
+
+    // Not allowlisted => rejected.
+    assert_eq!(
+        pool.try_swap_exact_in(&router_id, &a, &1_000, &0),
+        Err(Ok(Error::CallerNotAllowed))
+    );
+
+    // Allowlist router and perform cross-contract swap via router contract client.
+    pool.set_router(&router_id, &true);
+    assert!(pool.is_router_allowed(&router_id));
+
+    let out = router.do_swap(&pool.address, &a, &1_000, &0);
+    assert!(out > 0);
+    assert_eq!(TokenClient::new(&env, &b).balance(&router_id), out);
 }

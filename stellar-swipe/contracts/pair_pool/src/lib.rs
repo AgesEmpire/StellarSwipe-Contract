@@ -32,6 +32,7 @@ pub enum Error {
     UnknownToken = 7,
     ReservedForPool = 8,
     Overflow = 9,
+    CallerNotAllowed = 10,
 }
 
 #[contracttype]
@@ -58,6 +59,7 @@ pub enum DataKey {
     Config,
     Reserves,
     Shares(Address),
+    Router(Address),
 }
 
 fn mul_div(x: i128, y: i128, d: i128) -> Result<i128, Error> {
@@ -343,6 +345,80 @@ impl PairPool {
         }
         env.storage().instance().set(&DataKey::Reserves, &reserves);
         Ok(amount_in)
+    }
+
+    /// Admin: allow or revoke a router contract for cross-contract swaps.
+    pub fn set_router(env: Env, router: Address, allowed: bool) -> Result<(), Error> {
+        let (config, _) = load(&env)?;
+        config.admin.require_auth();
+        let key = DataKey::Router(router);
+        let storage = env.storage().persistent();
+        storage.set(&key, &allowed);
+        storage.extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        Ok(())
+    }
+
+    /// Returns whether `router` is allowed to call `swap_exact_in`.
+    pub fn is_router_allowed(env: Env, router: Address) -> Result<bool, Error> {
+        load(&env)?;
+        let key = DataKey::Router(router);
+        let storage = env.storage().persistent();
+        match storage.get(&key) {
+            Some(allowed) => {
+                storage.extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+                Ok(allowed)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Swap an exact input amount on behalf of an allowlisted caller contract.
+    /// The caller contract address is validated against the router allowlist and
+    /// must authorize the invocation.
+    pub fn swap_exact_in(
+        env: Env,
+        caller: Address,
+        token_in: Address,
+        amount_in: i128,
+        min_out: i128,
+    ) -> Result<i128, Error> {
+        caller.require_auth();
+        if !Self::is_router_allowed(env.clone(), caller.clone())? {
+            return Err(Error::CallerNotAllowed);
+        }
+        let (config, mut reserves) = load(&env)?;
+        let a_in = token_in == config.token_a;
+        if !a_in && token_in != config.token_b {
+            return Err(Error::UnknownToken);
+        }
+        if amount_in <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        let (reserve_in, reserve_out, token_out) = if a_in {
+            (reserves.a, reserves.b, config.token_b.clone())
+        } else {
+            (reserves.b, reserves.a, config.token_a.clone())
+        };
+        if reserve_in <= 0 || reserve_out <= 0 {
+            return Err(Error::InsufficientLiquidity);
+        }
+        let net = mul_div(amount_in, BPS - i128::from(config.fee_bps), BPS)?;
+        let out = mul_div(reserve_out, net, reserve_in + net)?;
+        if out <= 0 || out < min_out {
+            return Err(Error::SlippageExceeded);
+        }
+        pull(&env, &token_in, &caller, amount_in);
+        push(&env, &token_out, &caller, out);
+        let new_in = reserve_in.checked_add(amount_in).ok_or(Error::Overflow)?;
+        if a_in {
+            reserves.a = new_in;
+            reserves.b = reserve_out - out;
+        } else {
+            reserves.b = new_in;
+            reserves.a = reserve_out - out;
+        }
+        env.storage().instance().set(&DataKey::Reserves, &reserves);
+        Ok(out)
     }
 
     /// Sync stored reserves to actual token balances held by the contract.
