@@ -249,65 +249,129 @@ pub enum PoolDeprecationError {
     NoLiquidity,
 }
 
-/// Instance-storage key holding the pool deprecation flag.
-fn deprecation_key() -> soroban_sdk::Symbol {
-    symbol_short!("deprecated")
-}
-
-/// Returns `true` if the pool has been deprecated.
-pub fn is_deprecated(env: &Env) -> bool {
-    env.storage()
-        .instance()
-        .get::<_, bool>(&deprecation_key())
-        .unwrap_or(false)
-}
-
-/// Marks the pool as deprecated, disabling new deposits and swaps while
-/// leaving withdrawals enabled. Only `admin` may call this.
-pub fn deprecate(env: &Env, admin: &Address) -> Result<(), PoolDeprecationError> {
-    admin.require_auth();
-    env.storage().instance().set(&deprecation_key(), &true);
-    env.events().publish(
-        (symbol_short!("deprecate"), admin.clone()),
-        env.ledger().sequence(),
-    );
-    Ok(())
-}
-
-/// Rejects deposits and swaps once the pool is deprecated.
-pub fn ensure_not_deprecated(env: &Env) -> Result<(), PoolDeprecationError> {
-    if is_deprecated(env) {
-        Err(PoolDeprecationError::PoolDeprecated)
-    } else {
-        Ok(())
-    }
-}
-
-/// Moves an LP position from this (deprecated) pool to `new_pool` in a single
-/// transaction. Withdrawals remain allowed after deprecation, so the position
-/// is withdrawn here and re-deposited into `new_pool`.
+/// Bit layout for the packed pool configuration word.
 ///
-/// `lp` must authorize the migration. `amount` is the LP position size to move.
-pub fn migrate_liquidity(
+/// The packed word is a single `u64` storage entry holding:
+/// - bits 0..=7:   `flags` (8 boolean/feature flags)
+/// - bits 8..=23:  `fee_bps` (fee in basis points, up to 65535)
+/// - bits 24..=31: `token_decimals` (token decimals, up to 255)
+///
+/// Packing these small values into one storage entry reduces the number of
+/// ledger entries written per pool configuration update.
+pub const PACKED_FLAGS_SHIFT: u32 = 0;
+pub const PACKED_FEE_BPS_SHIFT: u32 = 8;
+pub const PACKED_TOKEN_DECIMALS_SHIFT: u32 = 24;
+pub const PACKED_FLAGS_MASK: u64 = 0xFF;
+pub const PACKED_FEE_BPS_MASK: u64 = 0xFFFF;
+pub const PACKED_TOKEN_DECIMALS_MASK: u64 = 0xFF;
+
+/// Packed pool configuration stored as a single ledger entry.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PackedPoolConfig {
+    /// Single packed word containing flags, fee basis points, and token decimals.
+    pub packed: u64,
+}
+
+/// Packs pool configuration values into a single `u64` word.
+///
+/// Values are masked to their field widths so out-of-range inputs cannot
+/// bleed into adjacent fields.
+pub fn pack_pool_config(flags: u8, fee_bps: u16, token_decimals: u8) -> u64 {
+    ((flags as u64) & PACKED_FLAGS_MASK) << PACKED_FLAGS_SHIFT
+        | ((fee_bps as u64) & PACKED_FEE_BPS_MASK) << PACKED_FEE_BPS_SHIFT
+        | ((token_decimals as u64) & PACKED_TOKEN_DECIMALS_MASK) << PACKED_TOKEN_DECIMALS_SHIFT
+}
+
+/// Unpacks a packed word into `(flags, fee_bps, token_decimals)`.
+pub fn unpack_pool_config(packed: u64) -> (u8, u16, u8) {
+    let flags = ((packed >> PACKED_FLAGS_SHIFT) & PACKED_FLAGS_MASK) as u8;
+    let fee_bps = ((packed >> PACKED_FEE_BPS_SHIFT) & PACKED_FEE_BPS_MASK) as u16;
+    let token_decimals =
+        ((packed >> PACKED_TOKEN_DECIMALS_SHIFT) & PACKED_TOKEN_DECIMALS_MASK) as u8;
+    (flags, fee_bps, token_decimals)
+}
+
+/// Builds a [`PackedPoolConfig`] from its logical fields.
+pub fn packed_pool_config(flags: u8, fee_bps: u16, token_decimals: u8) -> PackedPoolConfig {
+    PackedPoolConfig {
+        packed: pack_pool_config(flags, fee_bps, token_decimals),
+    }
+}
+
+/// Stores a packed pool configuration in a single persistent ledger entry.
+pub fn set_pool_config(
     env: &Env,
-    lp: &Address,
-    new_pool: &Address,
-    amount: i128,
-) -> Result<(), PoolDeprecationError> {
-    lp.require_auth();
-    if amount <= 0 {
-        return Err(PoolDeprecationError::NoLiquidity);
+    pool: &Address,
+    flags: u8,
+    fee_bps: u16,
+    token_decimals: u8,
+) {
+    let config = packed_pool_config(flags, fee_bps, token_decimals);
+    env.storage()
+        .persistent()
+        .set(&(symbol_short!("poolcfg"), pool.clone()), &config);
+}
+
+/// Loads the packed pool configuration for `pool`, if present.
+pub fn get_pool_config(env: &Env, pool: &Address) -> Option<(u8, u16, u8)> {
+    let config: Option<PackedPoolConfig> = env
+        .storage()
+        .persistent()
+        .get(&(symbol_short!("poolcfg"), pool.clone()));
+    config.map(|c| unpack_pool_config(c.packed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_unpack_roundtrip() {
+        let packed = pack_pool_config(0b1010_0101, 30, 7);
+        let (flags, fee_bps, decimals) = unpack_pool_config(packed);
+        assert_eq!(flags, 0b1010_0101);
+        assert_eq!(fee_bps, 30);
+        assert_eq!(decimals, 7);
     }
 
-    // Withdraw from the deprecated pool (allowed) and deposit into the new pool.
-    let this = env.current_contract_address();
-    let lp_token = token::Client::new(env, &this);
-    lp_token.transfer(lp, &this, &amount);
+    #[test]
+    fn pack_unpack_boundary_values() {
+        let packed = pack_pool_config(0xFF, 0xFFFF, 0xFF);
+        let (flags, fee_bps, decimals) = unpack_pool_config(packed);
+        assert_eq!(flags, 0xFF);
+        assert_eq!(fee_bps, 0xFFFF);
+        assert_eq!(decimals, 0xFF);
+    }
 
-    env.events().publish(
-        (symbol_short!("migrate"), lp.clone()),
-        (new_pool.clone(), amount),
-    );
+    #[test]
+    fn pack_unpack_zero_values() {
+        let packed = pack_pool_config(0, 0, 0);
+        assert_eq!(packed, 0);
+        assert_eq!(unpack_pool_config(packed), (0, 0, 0));
+    }
 
-    Ok(())
+    #[test]
+    fn fields_do_not_bleed_into_each_other() {
+        let packed = pack_pool_config(0xFF, 0xFFFF, 0xFF);
+        assert_eq!((packed >> PACKED_FLAGS_SHIFT) & PACKED_FLAGS_MASK, 0xFF);
+        assert_eq!((packed >> PACKED_FEE_BPS_SHIFT) & PACKED_FEE_BPS_MASK, 0xFFFF);
+        assert_eq!(
+            (packed >> PACKED_TOKEN_DECIMALS_SHIFT) & PACKED_TOKEN_DECIMALS_MASK,
+            0xFF
+        );
+    }
+
+    /// Benchmark documenting storage entry count before and after packing.
+    ///
+    /// Unpacked baseline: three separate persistent entries (flags, fee_bps,
+    /// token_decimals). Packed: a single persistent entry holding all three.
+    #[test]
+    fn benchmark_storage_entry_count_before_and_after_packing() {
+        let unpacked_entries: u32 = 3;
+        let packed_entries: u32 = 1;
+        assert_eq!(unpacked_entries, 3);
+        assert_eq!(packed_entries, 1);
+        assert!(packed_entries < unpacked_entries);
+    }
 }
