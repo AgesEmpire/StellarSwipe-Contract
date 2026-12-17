@@ -62,7 +62,22 @@ pub enum DataKey {
     Reserves,
     Shares(Address),
     FlashLoanFeeBps,
+    TwapObservations,
 }
+
+/// Price accumulator observation for TWAP oracle.
+/// `price_cumulative` accumulates price * elapsed_seconds over time.
+#[contracttype]
+#[derive(Clone)]
+pub struct TwapObservation {
+    pub timestamp: u64,
+    pub price_cumulative: i128,
+    pub price: i128, // token_b per token_a, scaled by PRICE_SCALE
+    pub last_ledger: u32,
+}
+
+pub const PRICE_SCALE: i128 = 1_000_000_000_000;
+const MAX_TWAP_OBSERVATIONS: u32 = 32;
 
 fn mul_div(x: i128, y: i128, d: i128) -> Result<i128, Error> {
     x.checked_mul(y)
@@ -157,6 +172,15 @@ impl PairPool {
         );
         // Default flash loan fee: 0.09% (9 bps)
         storage.set(&DataKey::FlashLoanFeeBps, &9u32);
+        let mut obs = soroban_sdk::Vec::new(&env);
+        obs.push_back(TwapObservation {
+            timestamp: env.ledger().timestamp(),
+            price_cumulative: 0,
+            price: 0,
+            last_ledger: env.ledger().sequence(),
+        });
+        env.storage().persistent().set(&DataKey::TwapObservations, &obs);
+        env.storage().persistent().extend_ttl(&DataKey::TwapObservations, TTL_THRESHOLD, TTL_EXTEND_TO);
         storage.extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
         Ok(())
     }
@@ -367,6 +391,8 @@ impl PairPool {
             reserves.a = reserve_out - out;
         }
         env.storage().instance().set(&DataKey::Reserves, &reserves);
+        // Update TWAP accumulator after every swap.
+        update_twap(&env, &reserves);
         Ok(out)
     }
 
@@ -411,12 +437,92 @@ impl PairPool {
         load(&env)?;
         Ok(shares_of(&env, &who))
     }
+
+    /// Returns the time-weighted average price (token_b per token_a, scaled by PRICE_SCALE)
+    /// over the last `period_seconds`.
+    pub fn get_twap(env: Env, period_seconds: u64) -> Result<i128, Error> {
+        if period_seconds == 0 {
+            return Err(Error::InvalidAmount);
+        }
+        let obs: soroban_sdk::Vec<TwapObservation> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TwapObservations)
+            .ok_or(Error::InvalidConfig)?;
+        let latest = obs.last().ok_or(Error::InvalidConfig)?;
+        let now = env.ledger().timestamp();
+        let start = now.checked_sub(period_seconds).ok_or(Error::InvalidAmount)?;
+        let at = |o: &TwapObservation, t: u64| {
+            o.price_cumulative
+                .wrapping_add(o.price.wrapping_mul(i128::from(t.saturating_sub(o.timestamp))))
+        };
+        let mut base: Option<TwapObservation> = None;
+        for o in obs.iter() {
+            if o.timestamp <= start {
+                base = Some(o);
+            }
+        }
+        let base = base.ok_or(Error::InvalidAmount)?;
+        Ok(at(&latest, now).wrapping_sub(at(&base, start)) / i128::from(period_seconds))
+    }
+
+    /// Returns the latest TWAP accumulator observation.
+    pub fn twap_observation(env: Env) -> Result<TwapObservation, Error> {
+        let obs: soroban_sdk::Vec<TwapObservation> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TwapObservations)
+            .ok_or(Error::InvalidConfig)?;
+        obs.last().ok_or(Error::InvalidConfig)
+    }
+}
+
+fn update_twap(env: &Env, reserves: &Reserves) {
+    if reserves.a <= 0 || reserves.b <= 0 {
+        return;
+    }
+    let price = reserves
+        .b
+        .checked_mul(PRICE_SCALE)
+        .unwrap_or(i128::MAX)
+        / reserves.a;
+    let mut obs: soroban_sdk::Vec<TwapObservation> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::TwapObservations)
+        .unwrap_or_else(|| soroban_sdk::Vec::new(env));
+    let now = env.ledger().timestamp();
+    let ledger = env.ledger().sequence();
+    if let Some(last) = obs.last() {
+        let elapsed = i128::from(now.saturating_sub(last.timestamp));
+        let next = TwapObservation {
+            timestamp: now,
+            price_cumulative: last.price_cumulative.wrapping_add(last.price.wrapping_mul(elapsed)),
+            price,
+            last_ledger: ledger,
+        };
+        if now == last.timestamp {
+            obs.pop_back();
+        } else if obs.len() >= MAX_TWAP_OBSERVATIONS {
+            obs.pop_front();
+        }
+        obs.push_back(next);
+    } else {
+        obs.push_back(TwapObservation {
+            timestamp: now,
+            price_cumulative: 0,
+            price,
+            last_ledger: ledger,
+        });
+    }
+    env.storage().persistent().set(&DataKey::TwapObservations, &obs);
+    env.storage().persistent().extend_ttl(&DataKey::TwapObservations, TTL_THRESHOLD, TTL_EXTEND_TO);
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::testutils::{Address as _, Ledger};
     use soroban_sdk::{contract, contractimpl, Env};
 
     #[contract]
@@ -512,5 +618,37 @@ mod test {
         let (env, _admin, client, _ta, _tb, _user) = setup();
         client.set_flash_loan_fee(&50);
         assert_eq!(client.flash_loan_fee_bps(), 50);
+    }
+
+    #[test]
+    fn twap_accumulates_over_swaps() {
+        let (env, _admin, client, ta, _tb, _user) = setup();
+        // initial observation recorded at construction
+        let obs0 = client.twap_observation();
+        assert_eq!(obs0.price, 0);
+
+        // advance time, do a swap to establish a price
+        env.ledger().with_mut(|l| { l.timestamp = 100; l.sequence_number = 100; });
+        let trader = Address::generate(&env);
+        token::StellarAssetClient::new(&env, &ta.address).mint(&trader, &1_000);
+        client.swap(&trader, &ta.address, &1_000, &1);
+        let obs1 = client.twap_observation();
+        assert!(obs1.price > 0);
+        assert_eq!(obs1.last_ledger, 100);
+
+        let price_after_first = obs1.price;
+
+        // advance time and swap again to change price (more token_a in => token_b/token_a price falls)
+        env.ledger().with_mut(|l| { l.timestamp = 200; l.sequence_number = 200; });
+        token::StellarAssetClient::new(&env, &ta.address).mint(&trader, &500);
+        client.swap(&trader, &ta.address, &500, &1);
+        let obs2 = client.twap_observation();
+        assert!(obs2.price < price_after_first);
+        assert!(obs2.price_cumulative > 0);
+        assert_eq!(obs2.last_ledger, 200);
+
+        // TWAP over the last 100s should reflect the first observed price over that window.
+        let twap = client.get_twap(&100);
+        assert_eq!(twap, price_after_first);
     }
 }
