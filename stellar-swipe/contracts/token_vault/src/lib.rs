@@ -50,6 +50,12 @@ pub enum DataKey {
     PendingUnstake(Address),
     /// Mandatory cooldown, in ledgers, before staked tokens can be withdrawn.
     StakeCooldownLedgers,
+    /// Next unique LP position NFT id (issue #1547).
+    NextPositionId,
+    /// NFT-style record of an LP deposit, keyed by position id.
+    LpPosition(u64),
+    /// Position ids owned by an address.
+    PositionIds(Address),
 }
 
 /// Reasons a vault call can fail.
@@ -81,6 +87,8 @@ pub enum VaultError {
     CooldownActive = 15,
     /// No unstake request is pending.
     NoPendingUnstake = 16,
+    /// No LP position exists with the given id.
+    PositionNotFound = 17,
     PriceImpactTooHigh = 11,
     OracleDeviation = 12,
     InvalidConfig = 13,
@@ -96,6 +104,18 @@ pub const MAX_BATCH: u32 = 10;
 pub trait PriceOracle {
     /// Price of one unit of `token` in a quote asset common to all tokens.
     fn get_reference_price(env: Env, token: Address) -> i128;
+}
+
+/// NFT-style record minted for each LP deposit (issue #1547).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LpPosition {
+    pub id: u64,
+    pub owner: Address,
+    pub tokens: Vec<Address>,
+    pub amounts: Vec<i128>,
+    /// Unix timestamp (seconds) at which the position was minted.
+    pub created_at: u64,
 }
 
 /// One leg of a `batch_swap`.
@@ -308,6 +328,36 @@ fn do_swap(
     Ok(amount_out)
 }
 
+/// Mint a unique NFT-style record for a deposit and index it by owner.
+fn mint_position(env: &Env, owner: &Address, token: &Address, amount: i128) -> Result<u64, VaultError> {
+    let id: u64 = env.storage().persistent().get(&DataKey::NextPositionId).unwrap_or(1);
+    let mut tokens = Vec::new(env);
+    tokens.push_back(token.clone());
+    let mut amounts = Vec::new(env);
+    amounts.push_back(amount);
+    let position = LpPosition {
+        id,
+        owner: owner.clone(),
+        tokens,
+        amounts,
+        created_at: env.ledger().timestamp(),
+    };
+    env.storage().persistent().set(&DataKey::LpPosition(id), &position);
+    env.storage().persistent().set(&DataKey::NextPositionId, &(id.checked_add(1).ok_or(VaultError::Overflow)?));
+    let index_key = DataKey::PositionIds(owner.clone());
+    let mut ids: Vec<u64> = env.storage().persistent().get(&index_key).unwrap_or_else(|| Vec::new(env));
+    ids.push_back(id);
+    env.storage().persistent().set(&index_key, &ids);
+    Ok(id)
+}
+
+fn read_position(env: &Env, id: u64) -> Result<LpPosition, VaultError> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::LpPosition(id))
+        .ok_or(VaultError::PositionNotFound)
+}
+
 #[contractimpl]
 impl TokenVault {
     /// Set the administrator. Can only be called once.
@@ -402,6 +452,75 @@ impl TokenVault {
                 .ok_or(VaultError::Overflow)?;
             set_i128(&env, &key, balance);
             add_deposits(&env, &token, amount)?;
+            mint_position(&env, &user, &token, amount)?;
+            Ok(())
+        })
+    }
+
+    /// Full details of the LP position identified by `id`.
+    pub fn get_position(env: Env, id: u64) -> Result<LpPosition, VaultError> {
+        read_position(&env, id)
+    }
+
+    /// Position ids currently owned by `owner`.
+    pub fn positions_of(env: Env, owner: Address) -> Vec<u64> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::PositionIds(owner))
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Transfer an LP position NFT to `new_owner`, moving its vault balances.
+    pub fn transfer_position(
+        env: Env,
+        id: u64,
+        new_owner: Address,
+    ) -> Result<(), VaultError> {
+        guarded(&env, || {
+            let mut position = read_position(&env, id)?;
+            position.owner.require_auth();
+            let old_owner = position.owner.clone();
+            if old_owner == new_owner {
+                return Ok(());
+            }
+            for (token, amount) in position.tokens.iter().zip(position.amounts.iter()) {
+                let from_key = DataKey::Balance(old_owner.clone(), token.clone());
+                let from_balance = get_i128(&env, &from_key);
+                if from_balance < amount {
+                    return Err(VaultError::InsufficientBalance);
+                }
+                set_i128(&env, &from_key, from_balance - amount);
+                let to_key = DataKey::Balance(new_owner.clone(), token.clone());
+                set_i128(
+                    &env,
+                    &to_key,
+                    get_i128(&env, &to_key)
+                        .checked_add(amount)
+                        .ok_or(VaultError::Overflow)?,
+                );
+            }
+            let old_index_key = DataKey::PositionIds(old_owner);
+            let mut old_ids: Vec<u64> = env
+                .storage()
+                .persistent()
+                .get(&old_index_key)
+                .unwrap_or_else(|| Vec::new(&env));
+            if let Some(pos) = old_ids.iter().position(|v| v == id) {
+                old_ids.remove(pos as u32);
+                env.storage().persistent().set(&old_index_key, &old_ids);
+            }
+            let new_index_key = DataKey::PositionIds(new_owner.clone());
+            let mut new_ids: Vec<u64> = env
+                .storage()
+                .persistent()
+                .get(&new_index_key)
+                .unwrap_or_else(|| Vec::new(&env));
+            new_ids.push_back(id);
+            env.storage().persistent().set(&new_index_key, &new_ids);
+            position.owner = new_owner;
+            env.storage()
+                .persistent()
+                .set(&DataKey::LpPosition(id), &position);
             Ok(())
         })
     }
