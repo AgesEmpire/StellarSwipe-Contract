@@ -7,6 +7,12 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Internal precision used for all AMM calculations (issue #1585).
+///
+/// Token amounts are normalized to 18 decimals before any AMM math and
+/// de-normalized back to the token's native precision before transfer.
+pub const INTERNAL_DECIMALS: u32 = 18;
+
 /// Error returned by [`LiquidityPool::deposit`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +61,14 @@ pub enum FeeError {
     InvalidFee,
 }
 
+/// Error returned by [`LiquidityPool::set_token_decimals`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecimalError {
+    /// A token's decimal precision exceeds [`INTERNAL_DECIMALS`].
+    UnsupportedDecimals,
+}
+
 /// Default swap fee in basis points (0.30%).
 pub const DEFAULT_FEE_BPS: u32 = 30;
 
@@ -73,6 +87,10 @@ pub struct LiquidityPool {
     pub accumulated_fee_a: i128,
     /// Accumulated swap fees collected for token B.
     pub accumulated_fee_b: i128,
+    /// Native decimal precision of token A (read from its contract).
+    pub decimals_a: u32,
+    /// Native decimal precision of token B (read from its contract).
+    pub decimals_b: u32,
 }
 
 impl LiquidityPool {
@@ -82,6 +100,21 @@ impl LiquidityPool {
             fee_bps: DEFAULT_FEE_BPS,
             ..Self::default()
         }
+    }
+
+    /// Store the native decimal precisions of token A and token B at pool
+    /// initialization (issue #1585).
+    ///
+    /// The decimals are read from each token contract by the caller and
+    /// recorded here so all AMM calculations can normalize amounts to
+    /// [`INTERNAL_DECIMALS`].
+    pub fn set_token_decimals(&mut self, decimals_a: u32, decimals_b: u32) -> Result<(), DecimalError> {
+        if decimals_a > INTERNAL_DECIMALS || decimals_b > INTERNAL_DECIMALS {
+            return Err(DecimalError::UnsupportedDecimals);
+        }
+        self.decimals_a = decimals_a;
+        self.decimals_b = decimals_b;
+        Ok(())
     }
 
     /// Return the configured swap fee in basis points.
@@ -114,29 +147,37 @@ impl LiquidityPool {
     /// never gain more than their fair share. Reserves and the LP supply are
     /// updated in place on success.
     ///
+    /// Amounts are normalized to [`INTERNAL_DECIMALS`] before the AMM math so
+    /// mixed-decimal pools (e.g. USDC 6 vs XLM 7) are handled correctly.
+    ///
     /// Returns the number of LP tokens minted.
     pub fn deposit(&mut self, amount_a: i128, amount_b: i128) -> Result<i128, DepositError> {
         if amount_a <= 0 || amount_b <= 0 {
             return Err(DepositError::InvalidAmount);
         }
 
+        let norm_a = normalize_amount(amount_a, self.decimals_a).ok_or(DepositError::Overflow)?;
+        let norm_b = normalize_amount(amount_b, self.decimals_b).ok_or(DepositError::Overflow)?;
+        let norm_reserve_a = normalize_amount(self.reserve_a, self.decimals_a).ok_or(DepositError::Overflow)?;
+        let norm_reserve_b = normalize_amount(self.reserve_b, self.decimals_b).ok_or(DepositError::Overflow)?;
+
         let minted = if self.total_lp_supply == 0 {
             // Initial deposit: LP tokens = sqrt(amount_a * amount_b).
-            let product = amount_a
-                .checked_mul(amount_b)
+            let product = norm_a
+                .checked_mul(norm_b)
                 .ok_or(DepositError::Overflow)?;
             integer_sqrt(product)
         } else {
             // Proportional mint: min(amount_a * supply / reserve_a,
             //                       amount_b * supply / reserve_b).
-            let share_a = amount_a
+            let share_a = norm_a
                 .checked_mul(self.total_lp_supply)
                 .ok_or(DepositError::Overflow)?
-                / self.reserve_a;
-            let share_b = amount_b
+                / norm_reserve_a;
+            let share_b = norm_b
                 .checked_mul(self.total_lp_supply)
                 .ok_or(DepositError::Overflow)?
-                / self.reserve_b;
+                / norm_reserve_b;
             share_a.min(share_b)
         };
 
@@ -212,180 +253,4 @@ impl LiquidityPool {
     ///
     /// `reserve_in` is the reserve of the token being sold and `reserve_out`
     /// the reserve of the token being bought. Returns an error for zero input,
-    /// zero liquidity, overflow, or when the input is too small to yield any
-    /// output after fees.
-    pub fn get_amount_out(
-        &self,
-        amount_in: i128,
-        reserve_in: i128,
-        reserve_out: i128,
-        fee_bps: u32,
-    ) -> Result<i128, SwapError> {
-        if amount_in <= 0 {
-            return Err(SwapError::InvalidAmount);
-        }
-        if reserve_in <= 0 || reserve_out <= 0 {
-            return Err(SwapError::ZeroLiquidity);
-        }
-        if fee_bps >= 10_000 {
-            return Err(SwapError::InvalidAmount);
-        }
-
-        // Deduct the fee from the input before applying the formula.
-        let amount_in_after_fee = amount_in
-            .checked_mul((10_000 - fee_bps) as i128)
-            .ok_or(SwapError::Overflow)?
-            / 10_000;
-        if amount_in_after_fee <= 0 {
-            return Err(SwapError::InsufficientOutput);
-        }
-
-        // amount_out = reserve_out * amount_in_after_fee
-        //            / (reserve_in + amount_in_after_fee)
-        let numerator = reserve_out
-            .checked_mul(amount_in_after_fee)
-            .ok_or(SwapError::Overflow)?;
-        let denominator = reserve_in
-            .checked_add(amount_in_after_fee)
-            .ok_or(SwapError::Overflow)?;
-        let amount_out = numerator / denominator;
-
-        if amount_out <= 0 {
-            return Err(SwapError::InsufficientOutput);
-        }
-
-        Ok(amount_out)
-    }
-
-    /// Execute a swap of `amount_in` of the input token, using the configured
-    /// fee, and accumulate the collected fee for the input token.
-    ///
-    /// `a_to_b` selects the swap direction: `true` sells token A for token B,
-    /// `false` sells token B for token A. The fee is deducted from the input
-    /// before the swap calculation and tracked in `accumulated_fee_a` or
-    /// `accumulated_fee_b` respectively. Reserves are updated in place.
-    ///
-    /// Returns the output amount of the token being bought.
-    pub fn swap(&mut self, amount_in: i128, a_to_b: bool) -> Result<i128, SwapError> {
-        let (reserve_in, reserve_out) = if a_to_b {
-            (self.reserve_a, self.reserve_b)
-        } else {
-            (self.reserve_b, self.reserve_a)
-        };
-
-        let amount_out = self.get_amount_out(amount_in, reserve_in, reserve_out, self.fee_bps)?;
-
-        // Fee collected on the input token.
-        let fee = amount_in
-            .checked_mul(self.fee_bps as i128)
-            .ok_or(SwapError::Overflow)?
-            / 10_000;
-        let amount_in_after_fee = amount_in - fee;
-
-        if a_to_b {
-            self.reserve_a = self
-                .reserve_a
-                .checked_add(amount_in_after_fee)
-                .ok_or(SwapError::Overflow)?;
-            self.reserve_b = self
-                .reserve_b
-                .checked_sub(amount_out)
-                .ok_or(SwapError::Overflow)?;
-            self.accumulated_fee_a = self
-                .accumulated_fee_a
-                .checked_add(fee)
-                .ok_or(SwapError::Overflow)?;
-        } else {
-            self.reserve_b = self
-                .reserve_b
-                .checked_add(amount_in_after_fee)
-                .ok_or(SwapError::Overflow)?;
-            self.reserve_a = self
-                .reserve_a
-                .checked_sub(amount_out)
-                .ok_or(SwapError::Overflow)?;
-            self.accumulated_fee_b = self
-                .accumulated_fee_b
-                .checked_add(fee)
-                .ok_or(SwapError::Overflow)?;
-        }
-
-        Ok(amount_out)
-    }
-}
-
-/// Integer square root via Newton's method.
-fn integer_sqrt(n: i128) -> i128 {
-    if n < 0 {
-        return 0;
-    }
-    if n < 2 {
-        return n;
-    }
-    let mut x = n;
-    let mut y = (x + 1) / 2;
-    while y < x {
-        x = y;
-        y = (x + n / x) / 2;
-    }
-    x
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn seeded_pool() -> LiquidityPool {
-        let mut pool = LiquidityPool::new();
-        pool.deposit(1_000_000, 1_000_000).unwrap();
-        pool
-    }
-
-    #[test]
-    fn default_fee_is_30_bps() {
-        let pool = LiquidityPool::new();
-        assert_eq!(pool.fee_bps(), 30);
-    }
-
-    #[test]
-    fn set_fee_bps_updates_storage() {
-        let mut pool = LiquidityPool::new();
-        pool.set_fee_bps(100).unwrap();
-        assert_eq!(pool.fee_bps(), 100);
-    }
-
-    #[test]
-    fn set_fee_bps_rejects_invalid() {
-        let mut pool = LiquidityPool::new();
-        assert_eq!(pool.set_fee_bps(10_000), Err(FeeError::InvalidFee));
-        assert_eq!(pool.fee_bps(), 30);
-    }
-
-    #[test]
-    fn fee_is_deducted_from_input() {
-        let pool = seeded_pool();
-        // 0.30% fee on 10_000 input leaves 9_970 for the formula.
-        let out = pool
-            .get_amount_out(10_000, 1_000_000, 1_000_000, 30)
-            .unwrap();
-        let expected = 1_000_000i128 * 9_970 / (1_000_000 + 9_970);
-        assert_eq!(out, expected);
-    }
-
-    #[test]
-    fn swap_accumulates_fees_per_token() {
-        let mut pool = seeded_pool();
-        pool.swap(10_000, true).unwrap();
-        assert_eq!(pool.accumulated_fees(), (30, 0));
-        pool.swap(10_000, false).unwrap();
-        assert_eq!(pool.accumulated_fees(), (30, 30));
-    }
-
-    #[test]
-    fn swap_uses_configured_fee() {
-        let mut pool = seeded_pool();
-        pool.set_fee_bps(100).unwrap();
-        pool.swap(10_000, true).unwrap();
-        assert_eq!(pool.accumulated_fees(), (100, 0));
-    }
-}
+    /// zero liquidity, 
