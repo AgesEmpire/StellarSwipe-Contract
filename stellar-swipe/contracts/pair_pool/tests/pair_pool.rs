@@ -72,3 +72,23 @@ fn ttls_are_extended() {
         assert_eq!(env.storage().persistent().get_ttl(&key), TTL_EXTEND_TO);
     });
 }
+
+#[test]
+fn stable_swap_has_lower_slippage_than_constant_product() {
+    // constant product pool
+    let (_env1, cp_pool, user1, a1, _b1) = setup(5);
+    cp_pool.add_liquidity(&user1, &1_000_000, &1_000_000);
+    let cp_out = cp_pool.get_amount_out(&a1, &10_000);
+
+    // stable pool with same reserves/fee
+    let (_env2, stable_pool, user2, a2, _b2) = setup(5);
+    stable_pool.add_liquidity(&user2, &1_000_000, &1_000_000);
+    stable_pool.set_stable(&100);
+    let stable_out = stable_pool.get_amount_out(&a2, &10_000);
+
+    // StableSwap should give more output (lower slippage) for pegged assets.
+    assert!(stable_out > cp_out);
+    // Both should be positive and less than input.
+    assert!(cp_out > 0);
+    assert!(stable_out < 10_000);
+}
