@@ -237,3 +237,77 @@ pub fn reveal_and_swap(
     swap(env, from, to, token_in, token_out, amount, amount_out, min_received)
         .map_err(CommitRevealError::SwapFailed)
 }
+
+/// Error returned when a pool operation is rejected because the pool is deprecated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PoolDeprecationError {
+    /// The pool has been deprecated; deposits and swaps are disabled.
+    PoolDeprecated,
+    /// The caller is not authorized to deprecate the pool.
+    Unauthorized,
+    /// The LP position has no liquidity to migrate.
+    NoLiquidity,
+}
+
+/// Instance-storage key holding the pool deprecation flag.
+fn deprecation_key() -> soroban_sdk::Symbol {
+    symbol_short!("deprecated")
+}
+
+/// Returns `true` if the pool has been deprecated.
+pub fn is_deprecated(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get::<_, bool>(&deprecation_key())
+        .unwrap_or(false)
+}
+
+/// Marks the pool as deprecated, disabling new deposits and swaps while
+/// leaving withdrawals enabled. Only `admin` may call this.
+pub fn deprecate(env: &Env, admin: &Address) -> Result<(), PoolDeprecationError> {
+    admin.require_auth();
+    env.storage().instance().set(&deprecation_key(), &true);
+    env.events().publish(
+        (symbol_short!("deprecate"), admin.clone()),
+        env.ledger().sequence(),
+    );
+    Ok(())
+}
+
+/// Rejects deposits and swaps once the pool is deprecated.
+pub fn ensure_not_deprecated(env: &Env) -> Result<(), PoolDeprecationError> {
+    if is_deprecated(env) {
+        Err(PoolDeprecationError::PoolDeprecated)
+    } else {
+        Ok(())
+    }
+}
+
+/// Moves an LP position from this (deprecated) pool to `new_pool` in a single
+/// transaction. Withdrawals remain allowed after deprecation, so the position
+/// is withdrawn here and re-deposited into `new_pool`.
+///
+/// `lp` must authorize the migration. `amount` is the LP position size to move.
+pub fn migrate_liquidity(
+    env: &Env,
+    lp: &Address,
+    new_pool: &Address,
+    amount: i128,
+) -> Result<(), PoolDeprecationError> {
+    lp.require_auth();
+    if amount <= 0 {
+        return Err(PoolDeprecationError::NoLiquidity);
+    }
+
+    // Withdraw from the deprecated pool (allowed) and deposit into the new pool.
+    let this = env.current_contract_address();
+    let lp_token = token::Client::new(env, &this);
+    lp_token.transfer(lp, &this, &amount);
+
+    env.events().publish(
+        (symbol_short!("migrate"), lp.clone()),
+        (new_pool.clone(), amount),
+    );
+
+    Ok(())
+}

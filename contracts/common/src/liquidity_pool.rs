@@ -1,4 +1,4 @@
-//! Liquidity pool deposit and withdrawal logic (issues #1505, #1506).
+//! Liquidity pool deposit and withdrawal logic (issues #1505, #1506, #1581).
 //!
 //! Provides `deposit()` and `withdraw()` entry points that accept token A and
 //! token B amounts, mint/burn LP tokens proportional to the depositor's pool
@@ -17,6 +17,8 @@ pub enum DepositError {
     Overflow,
     /// The deposit is too small to mint any LP tokens.
     ZeroLiquidityMinted,
+    /// The pool has been deprecated and no longer accepts deposits.
+    PoolDeprecated,
 }
 
 /// Error returned by [`LiquidityPool::withdraw`].
@@ -45,6 +47,8 @@ pub enum SwapError {
     Overflow,
     /// The input is too small to produce any output after fees.
     InsufficientOutput,
+    /// The pool has been deprecated and no longer accepts swaps.
+    PoolDeprecated,
 }
 
 /// Error returned by [`LiquidityPool::set_fee_bps`].
@@ -69,6 +73,21 @@ pub enum CommitRevealError {
     RevealTooEarly,
     /// The underlying swap failed.
     Swap(SwapError),
+}
+
+/// Error returned by [`LiquidityPool::migrate_liquidity`] (issue #1581).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationError {
+    /// The pool has not been deprecated; migration is only allowed after
+    /// deprecation.
+    PoolNotDeprecated,
+    /// The requested LP token amount is zero or negative.
+    InvalidAmount,
+    /// The caller does not hold enough LP tokens to migrate.
+    InsufficientLiquidity,
+    /// The migration would overflow the returned amounts.
+    Overflow,
 }
 
 /// Default swap fee in basis points (0.30%).
@@ -101,6 +120,8 @@ pub struct LiquidityPool {
     pub accumulated_fee_a: i128,
     /// Accumulated swap fees collected for token B.
     pub accumulated_fee_b: i128,
+    /// Whether the pool has been deprecated (issue #1581).
+    pub deprecated: bool,
 }
 
 impl LiquidityPool {
@@ -130,6 +151,19 @@ impl LiquidityPool {
     /// Return the accumulated fees collected for token A and token B.
     pub fn accumulated_fees(&self) -> (i128, i128) {
         (self.accumulated_fee_a, self.accumulated_fee_b)
+    }
+
+    /// Deprecate the pool (issue #1581). Admin-only at the contract layer.
+    ///
+    /// Once deprecated, new deposits and swaps are rejected while existing
+    /// LPs may still withdraw or migrate their liquidity.
+    pub fn deprecate(&mut self) {
+        self.deprecated = true;
+    }
+
+    /// Return whether the pool has been deprecated.
+    pub fn is_deprecated(&self) -> bool {
+        self.deprecated
     }
 
     /// Record a swap commitment hash together with the current ledger
@@ -185,6 +219,9 @@ impl LiquidityPool {
     ///
     /// Returns the number of LP tokens minted.
     pub fn deposit(&mut self, amount_a: i128, amount_b: i128) -> Result<i128, DepositError> {
+        if self.deprecated {
+            return Err(DepositError::PoolDeprecated);
+        }
         if amount_a <= 0 || amount_b <= 0 {
             return Err(DepositError::InvalidAmount);
         }
@@ -230,14 +267,8 @@ impl LiquidityPool {
         Ok(minted)
     }
 
-    /// Burn `lp_amount` LP tokens and withdraw the caller's proportional share
-    /// of the pool reserves.
-    ///
-    /// The returned amounts are computed from the current reserves:
-    /// `amount_a = lp_amount * reserve_a / total_lp_supply` and likewise for
-    /// token B. Reserves and the LP supply are decremented in place on success.
-    ///
-    /// Returns the `(amount_a, amount_b)` withdrawn from the pool.
+    /// Burn `lp_amount` LP tokens and return the proportional share of both
+    /// reserves. Withdrawals remain allowed after deprecation (issue #1581).
     pub fn withdraw(&mut self, lp_amount: i128) -> Result<(i128, i128), WithdrawError> {
         if lp_amount <= 0 {
             return Err(WithdrawError::InvalidAmount);
@@ -249,17 +280,17 @@ impl LiquidityPool {
             return Err(WithdrawError::InsufficientLiquidity);
         }
 
-        // Proportional amounts from current reserves.
-        let amount_a = lp_amount
-            .checked_mul(self.reserve_a)
+        let amount_a = self
+            .reserve_a
+            .checked_mul(lp_amount)
             .ok_or(WithdrawError::Overflow)?
             / self.total_lp_supply;
-        let amount_b = lp_amount
-            .checked_mul(self.reserve_b)
+        let amount_b = self
+            .reserve_b
+            .checked_mul(lp_amount)
             .ok_or(WithdrawError::Overflow)?
             / self.total_lp_supply;
 
-        // Decrement reserves and LP supply only after all checks pass.
         self.reserve_a -= amount_a;
         self.reserve_b -= amount_b;
         self.total_lp_supply -= lp_amount;
@@ -267,20 +298,140 @@ impl LiquidityPool {
         Ok((amount_a, amount_b))
     }
 
-    /// Compute the output amount for swapping `amount_in` of the input token
-    /// using the constant product formula `x * y = k` (issue #1507).
+    /// Migrate an LP position from this deprecated pool to `new_pool` in a
+    /// single transaction (issue #1581).
     ///
-    /// The swap fee (in basis points, e.g. `30` = 0.30%) is deducted from the
-    /// input before the formula is applied:
-    ///
-    /// ```text
-    /// amount_in_after_fee = amount_in * (10_000 - fee_bps) / 10_000
-    /// amount_out = reserve_out * amount_in_after_fee
-    ///            / (reserve_in + amount_in_after_fee)
-    /// ```
-    ///
-    /// `reserve_in` is the reserve of the token being sold and `reserve_out`
-    /// the reserve of the token being bought. Returns an error for zero input,
-    /// zero liquidity, 
+    /// Burns `lp_amount` LP tokens from this pool, withdraws the proportional
+    /// reserves, and deposits them into `new_pool`, minting the resulting LP
+    /// tokens there. Migration is only permitted once this pool is deprecated.
+    pub fn migrate_liquidity(
+        &mut self,
+        new_pool: &mut LiquidityPool,
+        lp_amount: i128,
+    ) -> Result<i128, MigrationError> {
+        if !self.deprecated {
+            return Err(MigrationError::PoolNotDeprecated);
+        }
+        if lp_amount <= 0 {
+            return Err(MigrationError::InvalidAmount);
+        }
+        if self.total_lp_supply == 0 || lp_amount > self.total_lp_supply {
+            return Err(MigrationError::InsufficientLiquidity);
+        }
 
-/* … truncated 5457 chars — edit only what you need near the top … */
+        let amount_a = self
+            .reserve_a
+            .checked_mul(lp_amount)
+            .ok_or(MigrationError::Overflow)?
+            / self.total_lp_supply;
+        let amount_b = self
+            .reserve_b
+            .checked_mul(lp_amount)
+            .ok_or(MigrationError::Overflow)?
+            / self.total_lp_supply;
+
+        self.reserve_a -= amount_a;
+        self.reserve_b -= amount_b;
+        self.total_lp_supply -= lp_amount;
+
+        new_pool
+            .deposit(amount_a, amount_b)
+            .map_err(|_| MigrationError::Overflow)
+    }
+
+    /// Compute the output amount for a swap of `amount_in` given the input and
+    /// output reserves, applying the configured fee. Rejected once the pool is
+    /// deprecated (issue #1581).
+    pub fn get_amount_out(
+        &self,
+        amount_in: i128,
+        reserve_in: i128,
+        reserve_out: i128,
+    ) -> Result<i128, SwapError> {
+        if self.deprecated {
+            return Err(SwapError::PoolDeprecated);
+        }
+        if amount_in <= 0 {
+            return Err(SwapError::InvalidAmount);
+        }
+        if reserve_in <= 0 || reserve_out <= 0 {
+            return Err(SwapError::ZeroLiquidity);
+        }
+
+        let amount_in_with_fee = amount_in
+            .checked_mul(10_000 - self.fee_bps as i128)
+            .ok_or(SwapError::Overflow)?;
+        let numerator = amount_in_with_fee
+            .checked_mul(reserve_out)
+            .ok_or(SwapError::Overflow)?;
+        let denominator = reserve_in
+            .checked_mul(10_000)
+            .ok_or(SwapError::Overflow)?
+            .checked_add(amount_in_with_fee)
+            .ok_or(SwapError::Overflow)?;
+
+        let amount_out = numerator / denominator;
+        if amount_out <= 0 {
+            return Err(SwapError::InsufficientOutput);
+        }
+        Ok(amount_out)
+    }
+}
+
+/// Integer square root via Newton's method.
+fn integer_sqrt(n: i128) -> i128 {
+    if n <= 0 {
+        return 0;
+    }
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deprecate_rejects_deposit_and_swap_but_allows_withdraw() {
+        let mut pool = LiquidityPool::new();
+        let minted = pool.deposit(1_000, 1_000).unwrap();
+        assert!(minted > 0);
+
+        pool.deprecate();
+        assert!(pool.is_deprecated());
+
+        assert_eq!(pool.deposit(100, 100), Err(DepositError::PoolDeprecated));
+        assert_eq!(
+            pool.get_amount_out(100, pool.reserve_a, pool.reserve_b),
+            Err(SwapError::PoolDeprecated)
+        );
+
+        let (a, b) = pool.withdraw(minted).unwrap();
+        assert!(a > 0 && b > 0);
+    }
+
+    #[test]
+    fn migrate_liquidity_moves_position_to_new_pool() {
+        let mut old_pool = LiquidityPool::new();
+        let minted = old_pool.deposit(1_000, 1_000).unwrap();
+
+        let mut new_pool = LiquidityPool::new();
+        // Migration is rejected before deprecation.
+        assert_eq!(
+            old_pool.migrate_liquidity(&mut new_pool, minted),
+            Err(MigrationError::PoolNotDeprecated)
+        );
+
+        old_pool.deprecate();
+        let new_lp = old_pool.migrate_liquidity(&mut new_pool, minted).unwrap();
+        assert!(new_lp > 0);
+        assert_eq!(old_pool.total_lp_supply, 0);
+        assert_eq!(new_pool.total_lp_supply, new_lp);
+        assert!(new_pool.reserve_a > 0 && new_pool.reserve_b > 0);
+    }
+}

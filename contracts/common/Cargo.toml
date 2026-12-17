@@ -33,6 +33,10 @@ path = "tests/swap_fee.rs"
 name = "liquidity_deposit_withdrawal"
 path = "tests/liquidity_deposit_withdrawal.rs"
 
+[[test]]
+name = "pool_deprecation"
+path = "tests/pool_deprecation.rs"
+
 [[bench]]
 name = "batch_authorization"
 harness = false
