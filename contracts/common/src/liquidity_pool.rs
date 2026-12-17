@@ -73,6 +73,8 @@ pub struct LiquidityPool {
     pub accumulated_fee_a: i128,
     /// Accumulated swap fees collected for token B.
     pub accumulated_fee_b: i128,
+    /// Issue #1562: multi-token pool support (number of tokens; 2 = legacy A/B).
+    pub token_count: u32,
 }
 
 impl LiquidityPool {
@@ -80,6 +82,7 @@ impl LiquidityPool {
     pub fn new() -> Self {
         Self {
             fee_bps: DEFAULT_FEE_BPS,
+            token_count: 2,
             ..Self::default()
         }
     }
