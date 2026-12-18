@@ -13,6 +13,34 @@ const BPS: i128 = 10_000;
 /// Supported fee tiers: 0.05%, 0.3% and 1%.
 pub const FEE_TIERS: [u32; 3] = [5, 30, 100];
 
+/// Configurable pool fee tiers.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum FeeTier {
+    /// 0.05%
+    FiveBps = 5,
+    /// 0.30%
+    ThirtyBps = 30,
+    /// 1.00%
+    OneHundredBps = 100,
+}
+
+impl FeeTier {
+    pub const fn bps(self) -> u32 {
+        self as u32
+    }
+
+    pub fn from_bps(bps: u32) -> Option<Self> {
+        match bps {
+            5 => Some(Self::FiveBps),
+            30 => Some(Self::ThirtyBps),
+            100 => Some(Self::OneHundredBps),
+            _ => None,
+        }
+    }
+}
+
 /// Ledgers per day at about five seconds per ledger.
 pub const DAY_IN_LEDGERS: u32 = 17_280;
 /// Entries are extended to this many ledgers.
@@ -64,6 +92,13 @@ pub struct Reserves {
     pub a: i128,
     pub b: i128,
     pub total_shares: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Quote {
+    pub output: i128,
+    pub price_impact_bps: i128,
 }
 
 #[contracttype]
@@ -576,6 +611,16 @@ impl PairPool {
         Ok(out)
     }
 
+    /// Read-only quote for a swap. Returns expected output and price impact (bps).
+    /// No state changes; accounts for the pool's configured fee tier.
+    pub fn quote(
+        env: Env,
+        token_in: Address,
+        amount_in: i128,
+        token_out: Address,
+    ) -> Result<Quote, Error> {
+        let (config, reserves) = load(&env)?;
+
     /// Buy an exact output amount, paying at most `max_amount_in`.
     /// Returns the actual input amount charged.
     pub fn swap_exact_out(
@@ -592,7 +637,7 @@ impl PairPool {
         if !a_in && token_in != config.token_b {
             return Err(Error::UnknownToken);
         }
-        let expected_out = if a_in {
+        let expected_out_token = if a_in {
             config.token_b.clone()
         } else {
             config.token_a.clone()
@@ -758,6 +803,31 @@ impl PairPool {
             amount,
         );
         Ok(())
+    }
+
+    /// Permissionless: transfer any token balance above tracked reserves to `recipient`.
+    /// Reserves are unchanged.
+    pub fn skim(env: Env, recipient: Address) -> Result<(i128, i128), Error> {
+        let (config, reserves) = load(&env)?;
+        let contract = env.current_contract_address();
+
+        let held_a = token::Client::new(&env, &config.token_a).balance(&contract);
+        let surplus_a = held_a.saturating_sub(reserves.a);
+        if surplus_a > 0 {
+            push(&env, &config.token_a, &recipient, surplus_a);
+        }
+
+        let held_b = token::Client::new(&env, &config.token_b).balance(&contract);
+        let surplus_b = held_b.saturating_sub(reserves.b);
+        if surplus_b > 0 {
+            push(&env, &config.token_b, &recipient, surplus_b);
+        }
+
+        env.events().publish(
+            (symbol_short!("skimmed"), recipient.clone()),
+            (surplus_a, surplus_b),
+        );
+        Ok((surplus_a, surplus_b))
     }
 
     // -------- Liquidity mining rewards (issue #1550) --------
