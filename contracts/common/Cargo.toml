@@ -34,6 +34,10 @@ name = "liquidity_deposit_withdrawal"
 path = "tests/liquidity_deposit_withdrawal.rs"
 
 [[test]]
+name = "pool_deprecation"
+path = "tests/pool_deprecation.rs"
+
+[[test]]
 name = "flash_loan"
 path = "tests/flash_loan.rs"
 
