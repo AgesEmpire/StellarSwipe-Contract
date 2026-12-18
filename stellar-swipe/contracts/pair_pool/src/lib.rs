@@ -62,8 +62,10 @@ pub enum Error {
     ReservedForPool = 8,
     Overflow = 9,
     CallerNotAllowed = 10,
-    FlashLoanNotRepaid = 10,
     InvalidFee = 11,
+    FlashLoanNotRepaid = 12,
+    /// The requested token pair is not served by this pool.
+    PoolNotFound = 13,
 }
 
 #[contracttype]
@@ -129,7 +131,53 @@ pub enum DataKey {
     Router(Address),
     FlashLoanFeeBps,
     TwapObservations,
+    /// Rolling swap volume / fee statistics.
+    PoolStats,
+    /// Spot prices observed after the most recent swaps.
+    RecentPrices,
+    /// Whether adaptive slippage protection is enforced on `swap`.
+    SlippageProtection,
 }
+
+/// Cumulative and windowed pool statistics, per token.
+///
+/// `volume_*`/`fees_*` cover the current window that started at
+/// `window_start_ledger` and lasts [`STATS_WINDOW_LEDGERS`]; the `total_*`
+/// fields are never reset.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolStats {
+    pub window_start_ledger: u32,
+    pub volume_a: i128,
+    pub volume_b: i128,
+    pub fees_a: i128,
+    pub fees_b: i128,
+    pub total_volume_a: i128,
+    pub total_volume_b: i128,
+    pub total_fees_a: i128,
+    pub total_fees_b: i128,
+}
+
+/// Result of [`PairPool::swap_with_partial_fill`].
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PartialFill {
+    /// Input actually swapped (pulled from the user).
+    pub amount_in: i128,
+    /// Output sent to the user.
+    pub amount_out: i128,
+    /// Input left unswapped (never pulled from the user).
+    pub amount_refunded: i128,
+}
+
+/// Length of a statistics window: about 24h of ledgers.
+pub const STATS_WINDOW_LEDGERS: u32 = DAY_IN_LEDGERS;
+/// Number of post-swap prices kept for the volatility estimate.
+pub const PRICE_HISTORY_LEN: u32 = 10;
+/// Slippage tolerance suggested for a pool with no observed volatility.
+pub const BASE_SLIPPAGE_BPS: u32 = 50;
+/// Upper bound on the suggested slippage tolerance.
+pub const MAX_SLIPPAGE_BPS: u32 = 1_000;
 
 /// Price accumulator observation for TWAP oracle.
 /// `price_cumulative` accumulates price * elapsed_seconds over time.
@@ -293,6 +341,184 @@ fn cp_out(reserve_in: i128, reserve_out: i128, amount_in: i128, fee_bps: u32) ->
     let net = mul_div(amount_in, BPS - i128::from(fee_bps), BPS)?;
     let out = mul_div(reserve_out, net, reserve_in + net)?;
     Ok(out)
+}
+
+fn compute_out(config: &Config, reserve_in: i128, reserve_out: i128, amount_in: i128) -> Result<i128, Error> {
+    match config.pool_type {
+        PoolType::Stable => stable_out(reserve_in, reserve_out, amount_in, config.amp, config.fee_bps),
+        PoolType::ConstantProduct => cp_out(reserve_in, reserve_out, amount_in, config.fee_bps),
+    }
+}
+
+/// Fee charged on `amount_in`.
+fn fee_of(config: &Config, amount_in: i128) -> Result<i128, Error> {
+    Ok(amount_in - mul_div(amount_in, BPS - i128::from(config.fee_bps), BPS)?)
+}
+
+/// Slippage of `out` against the pre-trade spot price, in bps, with the pool
+/// fee excluded so only the curve's price movement is measured.
+fn curve_impact_bps(
+    config: &Config,
+    reserve_in: i128,
+    reserve_out: i128,
+    amount_in: i128,
+    out: i128,
+) -> Result<i128, Error> {
+    let net = amount_in - fee_of(config, amount_in)?;
+    let ideal = mul_div(net, reserve_out, reserve_in)?;
+    if ideal <= 0 {
+        return Ok(0);
+    }
+    Ok(mul_div((ideal - out).max(0), BPS, ideal)?)
+}
+
+/// Spot price of token_a in token_b, scaled by `PRICE_SCALE`.
+fn spot_price(reserves: &Reserves) -> Option<i128> {
+    if reserves.a <= 0 || reserves.b <= 0 {
+        return None;
+    }
+    mul_div(reserves.b, PRICE_SCALE, reserves.a).ok()
+}
+
+fn slippage_protection_enabled(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::SlippageProtection)
+        .unwrap_or(false)
+}
+
+fn recent_prices(env: &Env) -> Vec<i128> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::RecentPrices)
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+fn push_price(prices: &mut Vec<i128>, price: i128) {
+    if prices.len() >= PRICE_HISTORY_LEN {
+        prices.pop_front();
+    }
+    prices.push_back(price);
+}
+
+/// `BASE_SLIPPAGE_BPS` plus twice the mean absolute swap-to-swap price move,
+/// capped at `MAX_SLIPPAGE_BPS`.
+fn suggested_slippage_bps(env: &Env) -> u32 {
+    let prices = recent_prices(env);
+    if prices.len() < 2 {
+        return BASE_SLIPPAGE_BPS;
+    }
+    let mut sum: i128 = 0;
+    let mut prev = prices.get(0).unwrap();
+    for price in prices.iter().skip(1) {
+        if prev > 0 {
+            let change = mul_div((price - prev).abs(), BPS, prev).unwrap_or(BPS);
+            sum = sum.saturating_add(change);
+        }
+        prev = price;
+    }
+    let mean = sum / i128::from(prices.len() - 1);
+    let suggested = i128::from(BASE_SLIPPAGE_BPS).saturating_add(mean.saturating_mul(2));
+    suggested.min(i128::from(MAX_SLIPPAGE_BPS)) as u32
+}
+
+fn empty_stats(window_start_ledger: u32) -> PoolStats {
+    PoolStats {
+        window_start_ledger,
+        volume_a: 0,
+        volume_b: 0,
+        fees_a: 0,
+        fees_b: 0,
+        total_volume_a: 0,
+        total_volume_b: 0,
+        total_fees_a: 0,
+        total_fees_b: 0,
+    }
+}
+
+/// Stored stats, with the window counters rolled over if it has expired.
+fn current_stats(env: &Env) -> PoolStats {
+    let now = env.ledger().sequence();
+    let mut stats: PoolStats = env
+        .storage()
+        .persistent()
+        .get(&DataKey::PoolStats)
+        .unwrap_or_else(|| empty_stats(now));
+    if now.saturating_sub(stats.window_start_ledger) >= STATS_WINDOW_LEDGERS {
+        stats.window_start_ledger = now;
+        stats.volume_a = 0;
+        stats.volume_b = 0;
+        stats.fees_a = 0;
+        stats.fees_b = 0;
+    }
+    stats
+}
+
+fn record_stats(env: &Env, a_in: bool, amount_in: i128, fee: i128) -> Result<(), Error> {
+    let mut stats = current_stats(env);
+    let add = |x: i128, y: i128| x.checked_add(y).ok_or(Error::Overflow);
+    if a_in {
+        stats.volume_a = add(stats.volume_a, amount_in)?;
+        stats.fees_a = add(stats.fees_a, fee)?;
+        stats.total_volume_a = add(stats.total_volume_a, amount_in)?;
+        stats.total_fees_a = add(stats.total_fees_a, fee)?;
+    } else {
+        stats.volume_b = add(stats.volume_b, amount_in)?;
+        stats.fees_b = add(stats.fees_b, fee)?;
+        stats.total_volume_b = add(stats.total_volume_b, amount_in)?;
+        stats.total_fees_b = add(stats.total_fees_b, fee)?;
+    }
+    let storage = env.storage().persistent();
+    storage.set(&DataKey::PoolStats, &stats);
+    storage.extend_ttl(&DataKey::PoolStats, TTL_THRESHOLD, TTL_EXTEND_TO);
+    Ok(())
+}
+
+/// Moves tokens, updates reserves and records TWAP, stats and price history.
+#[allow(clippy::too_many_arguments)]
+fn settle_swap(
+    env: &Env,
+    user: &Address,
+    config: &Config,
+    reserves: &mut Reserves,
+    a_in: bool,
+    token_in: &Address,
+    token_out: &Address,
+    amount_in: i128,
+    out: i128,
+) -> Result<(), Error> {
+    let mut prices = recent_prices(env);
+    if prices.is_empty() {
+        if let Some(price) = spot_price(reserves) {
+            push_price(&mut prices, price);
+        }
+    }
+    pull(env, token_in, user, amount_in);
+    push(env, token_out, user, out);
+    let (reserve_in, reserve_out) = if a_in {
+        (reserves.a, reserves.b)
+    } else {
+        (reserves.b, reserves.a)
+    };
+    let new_in = reserve_in.checked_add(amount_in).ok_or(Error::Overflow)?;
+    let new_out = reserve_out.checked_sub(out).ok_or(Error::Overflow)?;
+    if a_in {
+        reserves.a = new_in;
+        reserves.b = new_out;
+    } else {
+        reserves.b = new_in;
+        reserves.a = new_out;
+    }
+    env.storage().instance().set(&DataKey::Reserves, &*reserves);
+    update_twap(env, reserves);
+    record_stats(env, a_in, amount_in, fee_of(config, amount_in)?)?;
+    if let Some(price) = spot_price(reserves) {
+        push_price(&mut prices, price);
+    }
+    let storage = env.storage().persistent();
+    storage.set(&DataKey::RecentPrices, &prices);
+    storage.extend_ttl(&DataKey::RecentPrices, TTL_THRESHOLD, TTL_EXTEND_TO);
+    Ok(())
 }
 
 #[contract]
@@ -588,27 +814,145 @@ impl PairPool {
         if reserve_in <= 0 || reserve_out <= 0 {
             return Err(Error::InsufficientLiquidity);
         }
-        let out = match config.pool_type {
-            PoolType::Stable => stable_out(reserve_in, reserve_out, amount_in, config.amp, config.fee_bps)?,
-            PoolType::ConstantProduct => cp_out(reserve_in, reserve_out, amount_in, config.fee_bps)?,
-        };
+        let out = compute_out(&config, reserve_in, reserve_out, amount_in)?;
         if out <= 0 || out < min_out {
             return Err(Error::SlippageExceeded);
         }
-        pull(&env, &token_in, &user, amount_in);
-        push(&env, &token_out, &user, out);
-        let new_in = reserve_in.checked_add(amount_in).ok_or(Error::Overflow)?;
-        if a_in {
-            reserves.a = new_in;
-            reserves.b = reserve_out - out;
-        } else {
-            reserves.b = new_in;
-            reserves.a = reserve_out - out;
+        // Adaptive slippage protection (#1564): when enabled, the swap's
+        // curve slippage may not exceed the volatility-derived tolerance.
+        if slippage_protection_enabled(&env) {
+            let impact = curve_impact_bps(&config, reserve_in, reserve_out, amount_in, out)?;
+            if impact > i128::from(suggested_slippage_bps(&env)) {
+                return Err(Error::SlippageExceeded);
+            }
         }
-        env.storage().instance().set(&DataKey::Reserves, &reserves);
-        // Update TWAP accumulator after every swap.
-        update_twap(&env, &reserves);
+        settle_swap(&env, &user, &config, &mut reserves, a_in, &token_in, &token_out, amount_in, out)?;
         Ok(out)
+    }
+
+    /// Swap up to `amount_in`, filling only as much as keeps the curve price
+    /// impact (fee excluded) at or below `max_price_impact_bps` (#1566).
+    ///
+    /// Only the filled input is pulled from `user`; the remainder is reported
+    /// as `amount_refunded` instead of reverting the whole swap.
+    pub fn swap_with_partial_fill(
+        env: Env,
+        user: Address,
+        token_in: Address,
+        amount_in: i128,
+        min_out: i128,
+        max_price_impact_bps: u32,
+    ) -> Result<PartialFill, Error> {
+        user.require_auth();
+        let (config, mut reserves) = load(&env)?;
+        let a_in = token_in == config.token_a;
+        if !a_in && token_in != config.token_b {
+            return Err(Error::UnknownToken);
+        }
+        if amount_in <= 0 || max_price_impact_bps == 0 || i128::from(max_price_impact_bps) > BPS {
+            return Err(Error::InvalidAmount);
+        }
+        let (reserve_in, reserve_out, token_out) = if a_in {
+            (reserves.a, reserves.b, config.token_b.clone())
+        } else {
+            (reserves.b, reserves.a, config.token_a.clone())
+        };
+        if reserve_in <= 0 || reserve_out <= 0 {
+            return Err(Error::InsufficientLiquidity);
+        }
+        let max_impact = i128::from(max_price_impact_bps);
+        let fits = |x: i128| -> Result<Option<i128>, Error> {
+            let out = match compute_out(&config, reserve_in, reserve_out, x) {
+                Ok(out) if out > 0 => out,
+                Ok(_) | Err(Error::InsufficientLiquidity) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let impact = curve_impact_bps(&config, reserve_in, reserve_out, x, out)?;
+            Ok(if impact <= max_impact { Some(out) } else { None })
+        };
+
+        // Impact grows with size, so binary search the largest fillable input.
+        let (filled, out) = match fits(amount_in)? {
+            Some(out) => (amount_in, out),
+            None => {
+                let (mut lo, mut hi) = (0i128, amount_in);
+                let mut best = (0i128, 0i128);
+                while lo < hi {
+                    let mid = lo + (hi - lo + 1) / 2;
+                    match fits(mid)? {
+                        Some(out) => {
+                            best = (mid, out);
+                            lo = mid;
+                        }
+                        None => hi = mid - 1,
+                    }
+                }
+                best
+            }
+        };
+        if filled == 0 || out < min_out {
+            return Err(Error::SlippageExceeded);
+        }
+        settle_swap(&env, &user, &config, &mut reserves, a_in, &token_in, &token_out, filled, out)?;
+        Ok(PartialFill {
+            amount_in: filled,
+            amount_out: out,
+            amount_refunded: amount_in - filled,
+        })
+    }
+
+    /// Spot prices of the pair derived from reserves (#1601), as fixed-point
+    /// values scaled by [`PRICE_SCALE`]: `(price of token_a in token_b,
+    /// price of token_b in token_a)`. Read-only.
+    pub fn get_price(env: Env, token_a: Address, token_b: Address) -> Result<(i128, i128), Error> {
+        let (config, reserves) = load(&env)?;
+        let (reserve_x, reserve_y) = if token_a == config.token_a && token_b == config.token_b {
+            (reserves.a, reserves.b)
+        } else if token_a == config.token_b && token_b == config.token_a {
+            (reserves.b, reserves.a)
+        } else {
+            return Err(Error::PoolNotFound);
+        };
+        if reserve_x <= 0 || reserve_y <= 0 {
+            return Err(Error::InsufficientLiquidity);
+        }
+        Ok((
+            mul_div(reserve_y, PRICE_SCALE, reserve_x)?,
+            mul_div(reserve_x, PRICE_SCALE, reserve_y)?,
+        ))
+    }
+
+    /// Volume and fee statistics (#1565). The window fields read as zero once
+    /// the current [`STATS_WINDOW_LEDGERS`] window has elapsed.
+    pub fn get_pool_stats(env: Env) -> Result<PoolStats, Error> {
+        load(&env)?;
+        Ok(current_stats(&env))
+    }
+
+    /// Total value locked, denominated in `token_b` at the current spot price:
+    /// `reserve_b + reserve_a * reserve_b / reserve_a`.
+    pub fn get_tvl(env: Env) -> Result<i128, Error> {
+        let (_, reserves) = load(&env)?;
+        if reserves.a <= 0 || reserves.b <= 0 {
+            return Ok(reserves.b.max(0));
+        }
+        let a_in_b = mul_div(reserves.a, reserves.b, reserves.a)?;
+        reserves.b.checked_add(a_in_b).ok_or(Error::Overflow)
+    }
+
+    /// Recommended slippage tolerance in bps, derived from the variance of
+    /// the last [`PRICE_HISTORY_LEN`] post-swap prices (#1564).
+    pub fn get_suggested_slippage(env: Env) -> Result<u32, Error> {
+        load(&env)?;
+        Ok(suggested_slippage_bps(&env))
+    }
+
+    /// Admin: enforce the suggested slippage tolerance on `swap`.
+    pub fn set_slippage_protection(env: Env, enabled: bool) -> Result<(), Error> {
+        let (config, _) = load(&env)?;
+        config.admin.require_auth();
+        env.storage().instance().set(&DataKey::SlippageProtection, &enabled);
+        Ok(())
     }
 
     /// Read-only quote for a swap. Returns expected output and price impact (bps).
@@ -620,6 +964,37 @@ impl PairPool {
         token_out: Address,
     ) -> Result<Quote, Error> {
         let (config, reserves) = load(&env)?;
+        let a_in = token_in == config.token_a;
+        if !a_in && token_in != config.token_b {
+            return Err(Error::UnknownToken);
+        }
+        let expected_out = if a_in { &config.token_b } else { &config.token_a };
+        if &token_out != expected_out {
+            return Err(Error::UnknownToken);
+        }
+        if amount_in <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        let (reserve_in, reserve_out) = if a_in {
+            (reserves.a, reserves.b)
+        } else {
+            (reserves.b, reserves.a)
+        };
+        if reserve_in <= 0 || reserve_out <= 0 {
+            return Err(Error::InsufficientLiquidity);
+        }
+        let output = compute_out(&config, reserve_in, reserve_out, amount_in)?;
+        let ideal_out = mul_div(amount_in, reserve_out, reserve_in)?;
+        let price_impact_bps = if ideal_out > 0 {
+            mul_div(ideal_out - output, BPS, ideal_out)?
+        } else {
+            0
+        };
+        Ok(Quote {
+            output,
+            price_impact_bps,
+        })
+    }
 
     /// Buy an exact output amount, paying at most `max_amount_in`.
     /// Returns the actual input amount charged.
@@ -637,7 +1012,7 @@ impl PairPool {
         if !a_in && token_in != config.token_b {
             return Err(Error::UnknownToken);
         }
-        let expected_out_token = if a_in {
+        let expected_out = if a_in {
             config.token_b.clone()
         } else {
             config.token_a.clone()
@@ -663,17 +1038,7 @@ impl PairPool {
         if amount_in <= 0 || amount_in > max_amount_in {
             return Err(Error::SlippageExceeded);
         }
-        pull(&env, &token_in, &user, amount_in);
-        push(&env, &expected_out, &user, amount_out);
-        let new_in = reserve_in.checked_add(amount_in).ok_or(Error::Overflow)?;
-        if a_in {
-            reserves.a = new_in;
-            reserves.b = reserve_out - amount_out;
-        } else {
-            reserves.b = new_in;
-            reserves.a = reserve_out - amount_out;
-        }
-        env.storage().instance().set(&DataKey::Reserves, &reserves);
+        settle_swap(&env, &user, &config, &mut reserves, a_in, &token_in, &expected_out, amount_in, amount_out)?;
         Ok(amount_in)
     }
 
@@ -737,17 +1102,7 @@ impl PairPool {
         if out <= 0 || out < min_out {
             return Err(Error::SlippageExceeded);
         }
-        pull(&env, &token_in, &caller, amount_in);
-        push(&env, &token_out, &caller, out);
-        let new_in = reserve_in.checked_add(amount_in).ok_or(Error::Overflow)?;
-        if a_in {
-            reserves.a = new_in;
-            reserves.b = reserve_out - out;
-        } else {
-            reserves.b = new_in;
-            reserves.a = reserve_out - out;
-        }
-        env.storage().instance().set(&DataKey::Reserves, &reserves);
+        settle_swap(&env, &caller, &config, &mut reserves, a_in, &token_in, &token_out, amount_in, out)?;
         Ok(out)
     }
 
