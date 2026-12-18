@@ -32,6 +32,30 @@ pub enum DataKey {
     MaxPriceImpactBps,
     Oracle,
     MaxOracleDeviationBps,
+    /// Swap fee charged on the input amount, in basis points (default: 0).
+    SwapFeeBps,
+    /// Share of the swap fee credited to a referrer, in basis points (default: 0).
+    ReferralFeeBps,
+    /// Fees owed to `referrer`, denominated in `token`.
+    ReferralFees(Address, Address),
+    /// Governance token accepted for staking (issue #1545).
+    GovernanceToken,
+    /// Staked governance-token balance of `user`.
+    StakedBalance(Address),
+    /// Ledger sequence of the user's most recent stake.
+    LastStakeLedger(Address),
+    /// Ledger sequence of the user's most recent unstake request.
+    UnstakeRequestedLedger(Address),
+    /// Amount queued for unstaking by `user`.
+    PendingUnstake(Address),
+    /// Mandatory cooldown, in ledgers, before staked tokens can be withdrawn.
+    StakeCooldownLedgers,
+    /// Next unique LP position NFT id (issue #1547).
+    NextPositionId,
+    /// NFT-style record of an LP deposit, keyed by position id.
+    LpPosition(u64),
+    /// Position ids owned by an address.
+    PositionIds(Address),
 }
 
 /// Reasons a vault call can fail.
@@ -59,6 +83,12 @@ pub enum VaultError {
     ReentrancyGuard = 9,
     /// Arithmetic overflowed.
     Overflow = 10,
+    /// The staking cooldown has not elapsed yet.
+    CooldownActive = 15,
+    /// No unstake request is pending.
+    NoPendingUnstake = 16,
+    /// No LP position exists with the given id.
+    PositionNotFound = 17,
     PriceImpactTooHigh = 11,
     OracleDeviation = 12,
     InvalidConfig = 13,
@@ -76,6 +106,18 @@ pub trait PriceOracle {
     fn get_reference_price(env: Env, token: Address) -> i128;
 }
 
+/// NFT-style record minted for each LP deposit (issue #1547).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LpPosition {
+    pub id: u64,
+    pub owner: Address,
+    pub tokens: Vec<Address>,
+    pub amounts: Vec<i128>,
+    /// Unix timestamp (seconds) at which the position was minted.
+    pub created_at: u64,
+}
+
 /// One leg of a `batch_swap`.
 #[contracttype]
 #[derive(Clone)]
@@ -86,7 +128,10 @@ pub struct SwapParams {
     pub min_out: i128,
 }
 
+mod diag;
+mod metadata;
 mod permit;
+pub mod staking;
 
 #[contract]
 pub struct TokenVault;
@@ -188,6 +233,7 @@ fn do_swap(
     to_token: &Address,
     amount_in: i128,
     min_out: i128,
+    referral: Option<&Address>,
 ) -> Result<i128, VaultError> {
     if amount_in <= 0 || min_out < 0 {
         return Err(VaultError::InvalidAmount);
@@ -197,6 +243,23 @@ fn do_swap(
     }
     require_allowed(env, from_token)?;
     require_allowed(env, to_token)?;
+
+    // The swap fee is taken from the input amount; its configured share is
+    // accrued to the referrer in storage, while the remainder stays in the
+    // pool reserve as LP fee.
+    let fee_bps = env
+        .storage()
+        .instance()
+        .get::<_, u32>(&DataKey::SwapFeeBps)
+        .unwrap_or(0);
+    // Staking discounts are applied to the fee, never to the principal.
+    let discount = staking::fee_discount_bps(get_i128(env, &DataKey::StakedBalance(user.clone())));
+    let fee_bps = fee_bps * (10_000 - discount) / 10_000;
+    let fee = amount_in
+        .checked_mul(i128::from(fee_bps))
+        .ok_or(VaultError::Overflow)?
+        / BPS;
+    let swap_amount = amount_in - fee;
 
     let from_key = DataKey::Balance(user.clone(), from_token.clone());
     let from_balance = get_i128(env, &from_key);
@@ -213,10 +276,10 @@ fn do_swap(
     }
 
     let new_reserve_in = reserve_in
-        .checked_add(amount_in)
+        .checked_add(swap_amount)
         .ok_or(VaultError::Overflow)?;
     let amount_out = reserve_out
-        .checked_mul(amount_in)
+        .checked_mul(swap_amount)
         .ok_or(VaultError::Overflow)?
         / new_reserve_in;
     if amount_out <= 0 {
@@ -231,12 +294,26 @@ fn do_swap(
         .instance()
         .get::<_, u32>(&DataKey::MaxPriceImpactBps)
     {
-        let impact = amount_in.checked_mul(BPS).ok_or(VaultError::Overflow)? / new_reserve_in;
+        let impact = swap_amount.checked_mul(BPS).ok_or(VaultError::Overflow)? / new_reserve_in;
         if impact > i128::from(max) {
             return Err(VaultError::PriceImpactTooHigh);
         }
     }
-    check_oracle(env, from_token, to_token, amount_in, amount_out)?;
+    check_oracle(env, from_token, to_token, swap_amount, amount_out)?;
+
+    if let (Some(referrer), true) = (referral, fee > 0) {
+        let referral_bps = env
+            .storage()
+            .instance()
+            .get::<_, u32>(&DataKey::ReferralFeeBps)
+            .unwrap_or(0);
+        let share = fee
+            .checked_mul(i128::from(referral_bps))
+            .ok_or(VaultError::Overflow)?
+            / BPS;
+        let key = DataKey::ReferralFees(referrer.clone(), from_token.clone());
+        set_i128(env, &key, get_i128(env, &key).checked_add(share).ok_or(VaultError::Overflow)?);
+    }
 
     let to_key = DataKey::Balance(user.clone(), to_token.clone());
     let to_balance = get_i128(env, &to_key)
@@ -249,6 +326,36 @@ fn do_swap(
     add_deposits(env, from_token, -amount_in)?;
     add_deposits(env, to_token, amount_out)?;
     Ok(amount_out)
+}
+
+/// Mint a unique NFT-style record for a deposit and index it by owner.
+fn mint_position(env: &Env, owner: &Address, token: &Address, amount: i128) -> Result<u64, VaultError> {
+    let id: u64 = env.storage().persistent().get(&DataKey::NextPositionId).unwrap_or(1);
+    let mut tokens = Vec::new(env);
+    tokens.push_back(token.clone());
+    let mut amounts = Vec::new(env);
+    amounts.push_back(amount);
+    let position = LpPosition {
+        id,
+        owner: owner.clone(),
+        tokens,
+        amounts,
+        created_at: env.ledger().timestamp(),
+    };
+    env.storage().persistent().set(&DataKey::LpPosition(id), &position);
+    env.storage().persistent().set(&DataKey::NextPositionId, &(id.checked_add(1).ok_or(VaultError::Overflow)?));
+    let index_key = DataKey::PositionIds(owner.clone());
+    let mut ids: Vec<u64> = env.storage().persistent().get(&index_key).unwrap_or_else(|| Vec::new(env));
+    ids.push_back(id);
+    env.storage().persistent().set(&index_key, &ids);
+    Ok(id)
+}
+
+fn read_position(env: &Env, id: u64) -> Result<LpPosition, VaultError> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::LpPosition(id))
+        .ok_or(VaultError::PositionNotFound)
 }
 
 #[contractimpl]
@@ -345,6 +452,75 @@ impl TokenVault {
                 .ok_or(VaultError::Overflow)?;
             set_i128(&env, &key, balance);
             add_deposits(&env, &token, amount)?;
+            mint_position(&env, &user, &token, amount)?;
+            Ok(())
+        })
+    }
+
+    /// Full details of the LP position identified by `id`.
+    pub fn get_position(env: Env, id: u64) -> Result<LpPosition, VaultError> {
+        read_position(&env, id)
+    }
+
+    /// Position ids currently owned by `owner`.
+    pub fn positions_of(env: Env, owner: Address) -> Vec<u64> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::PositionIds(owner))
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Transfer an LP position NFT to `new_owner`, moving its vault balances.
+    pub fn transfer_position(
+        env: Env,
+        id: u64,
+        new_owner: Address,
+    ) -> Result<(), VaultError> {
+        guarded(&env, || {
+            let mut position = read_position(&env, id)?;
+            position.owner.require_auth();
+            let old_owner = position.owner.clone();
+            if old_owner == new_owner {
+                return Ok(());
+            }
+            for (token, amount) in position.tokens.iter().zip(position.amounts.iter()) {
+                let from_key = DataKey::Balance(old_owner.clone(), token.clone());
+                let from_balance = get_i128(&env, &from_key);
+                if from_balance < amount {
+                    return Err(VaultError::InsufficientBalance);
+                }
+                set_i128(&env, &from_key, from_balance - amount);
+                let to_key = DataKey::Balance(new_owner.clone(), token.clone());
+                set_i128(
+                    &env,
+                    &to_key,
+                    get_i128(&env, &to_key)
+                        .checked_add(amount)
+                        .ok_or(VaultError::Overflow)?,
+                );
+            }
+            let old_index_key = DataKey::PositionIds(old_owner);
+            let mut old_ids: Vec<u64> = env
+                .storage()
+                .persistent()
+                .get(&old_index_key)
+                .unwrap_or_else(|| Vec::new(&env));
+            if let Some(pos) = old_ids.iter().position(|v| v == id) {
+                old_ids.remove(pos as u32);
+                env.storage().persistent().set(&old_index_key, &old_ids);
+            }
+            let new_index_key = DataKey::PositionIds(new_owner.clone());
+            let mut new_ids: Vec<u64> = env
+                .storage()
+                .persistent()
+                .get(&new_index_key)
+                .unwrap_or_else(|| Vec::new(&env));
+            new_ids.push_back(id);
+            env.storage().persistent().set(&new_index_key, &new_ids);
+            position.owner = new_owner;
+            env.storage()
+                .persistent()
+                .set(&DataKey::LpPosition(id), &position);
             Ok(())
         })
     }
@@ -360,7 +536,200 @@ impl TokenVault {
         min_out: i128,
     ) -> Result<i128, VaultError> {
         user.require_auth();
-        guarded(&env, || do_swap(&env, &user, &from_token, &to_token, amount_in, min_out))
+        guarded(&env, || {
+            do_swap(&env, &user, &from_token, &to_token, amount_in, min_out, None)
+        })
+    }
+
+    /// Swap with an optional referral address (issue #1544). The referrer
+    /// accrues its configured share of the swap fee in persistent storage and
+    /// can withdraw it with `claim_referral_fees`.
+    pub fn swap_with_referral(
+        env: Env,
+        user: Address,
+        from_token: Address,
+        to_token: Address,
+        amount_in: i128,
+        min_out: i128,
+        referral: Option<Address>,
+    ) -> Result<i128, VaultError> {
+        user.require_auth();
+        guarded(&env, || {
+            do_swap(
+                &env,
+                &user,
+                &from_token,
+                &to_token,
+                amount_in,
+                min_out,
+                referral.as_ref(),
+            )
+        })
+    }
+
+    /// Admin: set the total swap fee in basis points charged on swap inputs.
+    pub fn set_swap_fee_bps(env: Env, bps: u32) -> Result<(), VaultError> {
+        admin(&env)?.require_auth();
+        if bps > 10_000 {
+            return Err(VaultError::InvalidConfig);
+        }
+        env.storage().instance().set(&DataKey::SwapFeeBps, &bps);
+        Ok(())
+    }
+
+    /// Admin: set the share of the swap fee (bps) credited to referrers.
+    pub fn set_referral_fee_bps(env: Env, bps: u32) -> Result<(), VaultError> {
+        admin(&env)?.require_auth();
+        if bps > 10_000 {
+            return Err(VaultError::InvalidConfig);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::ReferralFeeBps, &bps);
+        Ok(())
+    }
+
+    /// Accrued, unclaimed referral fees for `referrer` in `token`.
+    pub fn referral_fees(env: Env, referrer: Address, token: Address) -> i128 {
+        get_i128(&env, &DataKey::ReferralFees(referrer, token))
+    }
+
+    /// Pay all accrued fees in `token` to `referrer` and clear the balance.
+    pub fn claim_referral_fees(
+        env: Env,
+        referrer: Address,
+        token: Address,
+    ) -> Result<i128, VaultError> {
+        referrer.require_auth();
+        guarded(&env, || {
+            let key = DataKey::ReferralFees(referrer.clone(), token.clone());
+            let amount = get_i128(&env, &key);
+            if amount <= 0 {
+                return Err(VaultError::InvalidAmount);
+            }
+            set_i128(&env, &key, 0);
+            token::Client::new(&env, &token).transfer(
+                &env.current_contract_address(),
+                &referrer,
+                &amount,
+            );
+            Ok(amount)
+        })
+    }
+
+    // ── Governance-token staking (issue #1545) ──────────────────────────────
+
+    /// Admin: configure the governance token used for staking.
+    pub fn set_governance_token(env: Env, token: Address) -> Result<(), VaultError> {
+        admin(&env)?.require_auth();
+        env.storage().instance().set(&DataKey::GovernanceToken, &token);
+        Ok(())
+    }
+
+    /// Admin: configure the unstaking cooldown in ledger sequences.
+    pub fn set_stake_cooldown(env: Env, ledgers: u32) -> Result<(), VaultError> {
+        admin(&env)?.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::StakeCooldownLedgers, &ledgers);
+        Ok(())
+    }
+
+    /// Stake governance tokens to unlock a swap fee discount tier.
+    pub fn stake(env: Env, user: Address, amount: i128) -> Result<(), VaultError> {
+        user.require_auth();
+        if amount <= 0 {
+            return Err(VaultError::InvalidAmount);
+        }
+        let token: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::GovernanceToken)
+            .ok_or(VaultError::NotInitialized)?;
+        token::Client::new(&env, &token).transfer(&user, &env.current_contract_address(), &amount);
+        let key = DataKey::StakedBalance(user.clone());
+        let balance = get_i128(&env, &key)
+            .checked_add(amount)
+            .ok_or(VaultError::Overflow)?;
+        set_i128(&env, &key, balance);
+        env.storage().persistent().set(
+            &DataKey::LastStakeLedger(user),
+            &env.ledger().sequence(),
+        );
+        Ok(())
+    }
+
+    /// Queue `amount` of staked governance tokens for withdrawal.
+    pub fn request_unstake(env: Env, user: Address, amount: i128) -> Result<(), VaultError> {
+        user.require_auth();
+        if amount <= 0 {
+            return Err(VaultError::InvalidAmount);
+        }
+        let key = DataKey::StakedBalance(user.clone());
+        let staked = get_i128(&env, &key);
+        if staked < amount {
+            return Err(VaultError::InsufficientBalance);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::PendingUnstake(user.clone()), &amount);
+        env.storage().persistent().set(
+            &DataKey::UnstakeRequestedLedger(user),
+            &env.ledger().sequence(),
+        );
+        Ok(())
+    }
+
+    /// Complete a pending unstake once the configured cooldown has elapsed.
+    pub fn unstake(env: Env, user: Address) -> Result<i128, VaultError> {
+        user.require_auth();
+        let pending_key = DataKey::PendingUnstake(user.clone());
+        let amount: i128 = env
+            .storage()
+            .persistent()
+            .get(&pending_key)
+            .ok_or(VaultError::NoPendingUnstake)?;
+        let requested: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::UnstakeRequestedLedger(user.clone()))
+            .ok_or(VaultError::NoPendingUnstake)?;
+        let cooldown: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::StakeCooldownLedgers)
+            .unwrap_or(0);
+        let now = env.ledger().sequence();
+        if now < requested.saturating_add(cooldown) {
+            return Err(VaultError::CooldownActive);
+        }
+        let token: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::GovernanceToken)
+            .ok_or(VaultError::NotInitialized)?;
+        let balance_key = DataKey::StakedBalance(user.clone());
+        set_i128(&env, &balance_key, get_i128(&env, &balance_key) - amount);
+        env.storage().persistent().remove(&pending_key);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::UnstakeRequestedLedger(user.clone()));
+        token::Client::new(&env, &token).transfer(
+            &env.current_contract_address(),
+            &user,
+            &amount,
+        );
+        Ok(amount)
+    }
+
+    /// Staked governance-token balance of `user`.
+    pub fn staked_balance(env: Env, user: Address) -> i128 {
+        get_i128(&env, &DataKey::StakedBalance(user))
+    }
+
+    /// Fee discount in basis points currently earned by `user`.
+    pub fn fee_discount_bps(env: Env, user: Address) -> u32 {
+        staking::fee_discount_bps(get_i128(&env, &DataKey::StakedBalance(user)))
     }
 
     /// Withdraw `amount` of `token` from the caller's vault balance. Not
@@ -438,6 +807,7 @@ impl TokenVault {
                     &s.to_token,
                     s.amount_in,
                     s.min_out,
+                    None,
                 )?);
             }
             Ok(outputs)
