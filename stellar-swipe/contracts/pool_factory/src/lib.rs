@@ -1,10 +1,10 @@
 #![no_std]
 //! Deploys one pool per token pair and keeps the registry. The pool WASM must
-//! take `(token_a, token_b)` as constructor arguments.
+//! take `(admin, token_a, token_b, fee_bps)` as constructor arguments.
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, xdr::ToXdr, Address,
-    BytesN, Env,
+    contract, contracterror, contractimpl, contracttype, symbol_short, xdr::ToXdr, Address, BytesN,
+    Env,
 };
 
 #[contracterror]
@@ -15,6 +15,7 @@ pub enum Error {
     PoolExists = 2,
     PoolNotFound = 3,
     NotInitialized = 4,
+    InvalidFee = 5,
 }
 
 #[contracttype]
@@ -40,7 +41,17 @@ impl PoolFactory {
         env.storage().instance().set(&DataKey::PoolWasm, &pool_wasm);
     }
 
-    pub fn create_pool(env: Env, token_a: Address, token_b: Address) -> Result<Address, Error> {
+    /// Permissionless pool creation for a token pair + fee tier.
+    /// Deploys a new pool contract and stores the pair -> pool mapping.
+    pub fn create_pool(
+        env: Env,
+        token_a: Address,
+        token_b: Address,
+        fee_bps: u32,
+    ) -> Result<Address, Error> {
+        if fee_bps == 0 {
+            return Err(Error::InvalidFee);
+        }
         let (lo, hi) = sorted(token_a, token_b)?;
         let key = DataKey::Pool(lo.clone(), hi.clone());
         if env.storage().persistent().has(&key) {
@@ -53,14 +64,15 @@ impl PoolFactory {
             .ok_or(Error::NotInitialized)?;
         let salt = env
             .crypto()
-            .sha256(&(lo.clone(), hi.clone()).to_xdr(&env));
+            .sha256(&(lo.clone(), hi.clone(), fee_bps).to_xdr(&env));
+        let admin = env.current_contract_address();
         let pool = env
             .deployer()
             .with_current_contract(salt)
-            .deploy_v2(wasm, (lo, hi));
+            .deploy_v2(wasm, (admin, lo.clone(), hi.clone(), fee_bps));
         env.storage().persistent().set(&key, &pool);
         env.events()
-            .publish((symbol_short!("pool_new"),), pool.clone());
+            .publish((symbol_short!("pool_new"), lo, hi), pool.clone());
         Ok(pool)
     }
 
