@@ -77,6 +77,18 @@ pub fn init_admin(env: &Env, admin: &Address) -> Result<(), AdminError> {
     Ok(())
 }
 
+/// Initializes the contract with `admin` on the first call only.
+///
+/// Panics if the admin role has already been initialized, preventing
+/// re-initialization. Subsequent admin changes must go through
+/// [`transfer_admin`].
+pub fn initialize(env: &Env, admin: &Address) {
+    if env.storage().instance().has(&AdminKey::Admin) {
+        panic!("admin already initialized");
+    }
+    env.storage().instance().set(&AdminKey::Admin, admin);
+}
+
 /// Returns the stored admin address, or `None` if not yet initialized.
 pub fn get_admin(env: &Env) -> Option<Address> {
     env.storage().instance().get(&AdminKey::Admin)
@@ -84,15 +96,14 @@ pub fn get_admin(env: &Env) -> Option<Address> {
 
 /// Requires that `caller` is the stored admin and has authorized the call.
 ///
-/// Returns [`AdminError::NotInitialized`] when no admin is stored and
-/// [`AdminError::Unauthorized`] when the caller is not the admin.
-pub fn require_admin(env: &Env, caller: &Address) -> Result<(), AdminError> {
+/// Panics if the admin role has not been initialized or if `caller` is not the
+/// stored admin.
+pub fn require_admin(env: &Env, caller: &Address) {
     caller.require_auth();
-    let admin = get_admin(env).ok_or(AdminError::NotInitialized)?;
+    let admin = get_admin(env).expect("admin not initialized");
     if &admin != caller {
-        return Err(AdminError::Unauthorized);
+        panic!("caller is not admin");
     }
-    Ok(())
 }
 
 /// Transfers the admin role from the current admin to `new_admin`.
@@ -104,7 +115,7 @@ pub fn transfer_admin(
     caller: &Address,
     new_admin: &Address,
 ) -> Result<(), AdminError> {
-    require_admin(env, caller)?;
+    require_admin(env, caller);
     env.storage().instance().set(&AdminKey::Admin, new_admin);
     env.events()
         .publish((soroban_sdk::symbol_short!("admin_xfer"),), new_admin.clone());
@@ -121,7 +132,7 @@ pub fn set_fee_parameter(
     key: &soroban_sdk::Symbol,
     value: i128,
 ) -> Result<(), AdminError> {
-    require_admin(env, caller)?;
+    require_admin(env, caller);
     env.storage().instance().set(key, &value);
     Ok(())
 }
@@ -135,7 +146,7 @@ pub fn set_protocol_fee_rate(
     caller: &Address,
     rate_bps: u32,
 ) -> Result<(), ProtocolFeeError> {
-    require_admin(env, caller).map_err(|_| ProtocolFeeError::Unauthorized)?;
+    require_admin(env, caller);
     if rate_bps > MAX_PROTOCOL_FEE_BPS {
         return Err(ProtocolFeeError::InvalidRate);
     }
@@ -160,7 +171,7 @@ pub fn set_treasury(
     caller: &Address,
     treasury: &Address,
 ) -> Result<(), ProtocolFeeError> {
-    require_admin(env, caller).map_err(|_| ProtocolFeeError::Unauthorized)?;
+    require_admin(env, caller);
     env.storage()
         .instance()
         .set(&ProtocolFeeKey::Treasury, treasury);
@@ -214,7 +225,7 @@ pub fn collect_protocol_fee(env: &Env, amount: i128) -> Result<i128, ProtocolFee
 /// While paused, sensitive operations guarded by [`require_not_paused`] are
 /// rejected.
 pub fn pause(env: &Env, caller: &Address) -> Result<(), AdminError> {
-    require_admin(env, caller)?;
+    require_admin(env, caller);
     env.storage()
         .instance()
         .set(&soroban_sdk::symbol_short!("paused"), &true);
@@ -223,132 +234,6 @@ pub fn pause(env: &Env, caller: &Address) -> Result<(), AdminError> {
 
 /// Unpauses the contract. Admin-only.
 pub fn unpause(env: &Env, caller: &Address) -> Result<(), AdminError> {
-    require_admin(env, caller)?;
-    env.storage()
-        .instance()
-        .set(&soroban_sdk::symbol_short!("paused"), &false);
-    Ok(())
-}
+    require_admin(env, caller);
 
-/// Returns whether the contract is currently paused.
-pub fn is_paused(env: &Env) -> bool {
-    env.storage()
-        .instance()
-        .get(&soroban_sdk::symbol_short!("paused"))
-        .unwrap_or(false)
-}
-
-/// Rejects the call when the contract is paused.
-pub fn require_not_paused(env: &Env) -> Result<(), AdminError> {
-    if is_paused(env) {
-        return Err(AdminError::Paused);
-    }
-    Ok(())
-}
-
-/// Performs an emergency withdrawal of `amount` to `recipient`. Admin-only.
-///
-/// Emergency withdrawals are permitted even while the contract is paused so the
-/// admin can recover funds during an incident. The withdrawal is evented.
-pub fn emergency_withdraw(
-    env: &Env,
-    caller: &Address,
-    recipient: &Address,
-    amount: i128,
-) -> Result<(), AdminError> {
-    require_admin(env, caller)?;
-    env.events().publish(
-        (soroban_sdk::symbol_short!("emrg_wd"),),
-        (recipient.clone(), amount),
-    );
-    Ok(())
-}
-
-/// Lifecycle states a queued governance timelock action can be in.
-#[contracttype]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TimelockActionState {
-    /// Queued and waiting for the timelock delay to elapse.
-    Queued,
-    /// Timelock delay elapsed; the action may be executed.
-    Ready,
-    /// The action has been executed. Terminal state.
-    Executed,
-    /// The action has been cancelled. Terminal state.
-    Cancelled,
-}
-
-/// A queued governance timelock action.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TimelockAction {
-    pub id: u64,
-    /// Address that queued the action and is authorized to cancel it.
-    pub proposer: Address,
-    /// Address that governs the treasury (e.g. the governance contract).
-    pub governor: Address,
-    pub state: TimelockActionState,
-    /// Ledger timestamp at which the action becomes executable.
-    pub executable_at: u64,
-}
-
-/// Errors returned by the timelock cancellation and execution paths.
-#[contracttype]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TimelockError {
-    /// The action does not exist.
-    NotFound,
-    /// The caller is not authorized to cancel the action.
-    Unauthorized,
-    /// The action is not in a state from which cancellation is allowed.
-    NotCancellable,
-    /// The action is not in a state from which execution is allowed.
-    NotExecutable,
-}
-
-/// Errors returned by the revenue source allowlist paths.
-#[contracttype]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AllowlistError {
-    /// The caller is not authorized to mutate the allowlist.
-    Unauthorized,
-    /// The source is already registered in the allowlist.
-    AlreadyRegistered,
-    /// The source is not registered in the allowlist.
-    NotRegistered,
-    /// The source is not authorized to deposit fees.
-    SourceNotAllowed,
-}
-
-/// A pending payout recipient change awaiting its rotation delay.
-///
-/// The `recipient` is not used for payouts until the ledger reaches
-/// `activates_at`. Until then the currently active recipient keeps receiving
-/// fees, so a compromised or accidental admin update cannot redirect the fees
-/// that accumulate during the delay window.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PendingRecipient {
-    /// The proposed payout recipient.
-    pub recipient: Address,
-    /// Address that proposed the change and is authorized to cancel it.
-    pub proposer: Address,
-    /// Ledger sequence at which the pending recipient becomes active.
-    pub activates_at: u32,
-}
-
-/// Errors returned by the payout recipient rotation paths.
-#[contracttype]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RecipientError {
-    /// The caller is not authorized to mutate the payout recipient.
-    Unauthorized,
-    /// There is no pending recipient change to act on.
-    NoPendingRecipient,
-    /// The rotation delay has not yet elapsed.
-    DelayNotElapsed,
-}
-
-/// Retu
-
-/* … truncated 4914 chars — edit only what you need near the top … */
+/* … truncated 4071 chars — edit only what you need near the top … */
