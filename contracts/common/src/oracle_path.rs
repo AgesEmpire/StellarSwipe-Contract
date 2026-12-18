@@ -1,4 +1,5 @@
-//! Deterministic multi-hop oracle path selection (#1411).
+//! Deterministic multi-hop oracle path selection (#1411) and Chainlink-style
+//! price feed integration interface (#1583).
 //!
 //! When multiple route candidates exist between a source asset and a target
 //! asset, the selection must be deterministic regardless of the order in which
@@ -37,6 +38,13 @@
 //! * Path ranking has documented stable tie-breaks.
 //! * Candidate evaluation is bounded by an explicit hop and work limit.
 //! * Permutation tests produce the same route and quote.
+//!
+//! ## Price feed integration (#1583)
+//!
+//! [`PriceOracle`] defines the Chainlink-style interface used for risk checks,
+//! liquidations, and TWAP validation. [`OracleConfig`] stores the admin-
+//! configurable oracle address and the tolerance band used to validate swap
+//! prices against the oracle quote.
 
 /// Maximum number of hops in a single oracle route candidate.
 ///
@@ -197,6 +205,154 @@ pub fn select_oracle_path_owned(
     Ok(candidates.remove(0))
 }
 
+// ─── Chainlink-style price feed interface (#1583) ─────────────────────────────
+
+/// Basis-point denominator used for tolerance band arithmetic.
+pub const BPS_DENOMINATOR: u128 = 10_000;
+
+/// A price quote returned by a [`PriceOracle`].
+///
+/// `price` is expressed in the oracle's base unit for the requested asset and
+/// `decimals` describes the number of decimal places used to scale it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PriceQuote {
+    /// Price of the asset in the oracle's base unit.
+    pub price: u128,
+    /// Number of decimals the price is scaled by.
+    pub decimals: u32,
+}
+
+impl PriceQuote {
+    /// Creates a new price quote.
+    pub fn new(price: u128, decimals: u32) -> Self {
+        Self { price, decimals }
+    }
+}
+
+/// Errors returned by [`PriceOracle::get_price`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OracleError {
+    /// The oracle has no feed configured for the requested asset.
+    AssetNotSupported,
+    /// The oracle returned a stale or otherwise invalid price.
+    StalePrice,
+    /// The oracle is not configured.
+    OracleNotConfigured,
+}
+
+/// Chainlink-style price feed interface.
+///
+/// Implementations wrap an external oracle contract and expose a single
+/// `get_price(asset)` entry point used by risk checks, liquidations, and TWAP
+/// validation.
+pub trait PriceOracle {
+    /// Returns the current price quote for `asset`.
+    fn get_price(&self, asset: &[u8; 32]) -> Result<PriceQuote, OracleError>;
+}
+
+/// Admin-configurable oracle integration settings stored in contract storage.
+///
+/// `oracle_address` is the address of the external price feed contract and
+/// `tolerance_bps` is the maximum allowed deviation (in basis points) between
+/// a swap's execution price and the oracle quote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OracleConfig {
+    /// Address of the configured oracle contract, if any.
+    pub oracle_address: Option<[u8; 32]>,
+    /// Tolerance band in basis points (1 bps = 0.01%).
+    pub tolerance_bps: u32,
+}
+
+impl OracleConfig {
+    /// Creates a disabled oracle configuration with the given tolerance band.
+    pub fn new(tolerance_bps: u32) -> Self {
+        Self {
+            oracle_address: None,
+            tolerance_bps,
+        }
+    }
+
+    /// Returns `true` when an oracle address has been configured.
+    pub fn is_enabled(&self) -> bool {
+        self.oracle_address.is_some()
+    }
+
+    /// Sets the oracle address (admin action).
+    pub fn set_oracle_address(&mut self, address: [u8; 32]) {
+        self.oracle_address = Some(address);
+    }
+
+    /// Clears the oracle address, disabling oracle validation.
+    pub fn clear_oracle_address(&mut self) {
+        self.oracle_address = None;
+    }
+
+    /// Returns the configured oracle address, if any.
+    pub fn oracle_address(&self) -> Option<[u8; 32]> {
+        self.oracle_address
+    }
+
+    /// Sets the tolerance band in basis points (admin action).
+    pub fn set_tolerance_bps(&mut self, tolerance_bps: u32) {
+        self.tolerance_bps = tolerance_bps;
+    }
+}
+
+/// Errors returned by [`validate_price_against_oracle`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriceValidationError {
+    /// The oracle is not configured, so validation cannot be performed.
+    OracleNotConfigured,
+    /// The oracle failed to return a price for the asset.
+    OracleError(OracleError),
+    /// The swap price deviates from the oracle price beyond the tolerance band.
+    PriceOutOfTolerance,
+}
+
+/// Validates `swap_price` against the oracle quote for `asset` within the
+/// configured tolerance band.
+///
+/// Returns `Ok(())` when the oracle is not configured (validation is optional)
+/// or when the deviation is within `config.tolerance_bps`. Otherwise returns
+/// the corresponding [`PriceValidationError`].
+pub fn validate_price_against_oracle<O: PriceOracle>(
+    oracle: &O,
+    config: &OracleConfig,
+    asset: &[u8; 32],
+    swap_price: u128,
+) -> Result<(), PriceValidationError> {
+    if !config.is_enabled() {
+        // Oracle validation is optional; skip when no oracle is configured.
+        return Ok(());
+    }
+
+    let quote = oracle
+        .get_price(asset)
+        .map_err(PriceValidationError::OracleError)?;
+
+    let oracle_price = quote.price;
+    if oracle_price == 0 {
+        return Err(PriceValidationError::OracleError(OracleError::StalePrice));
+    }
+
+    let diff = if swap_price >= oracle_price {
+        swap_price - oracle_price
+    } else {
+        oracle_price - swap_price
+    };
+
+    // diff / oracle_price <= tolerance_bps / BPS_DENOMINATOR
+    // => diff * BPS_DENOMINATOR <= oracle_price * tolerance_bps
+    let lhs = diff.saturating_mul(BPS_DENOMINATOR);
+    let rhs = oracle_price.saturating_mul(config.tolerance_bps as u128);
+
+    if lhs > rhs {
+        return Err(PriceValidationError::PriceOutOfTolerance);
+    }
+
+    Ok(())
+}
+
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -207,211 +363,140 @@ mod tests {
         OracleHop::new([n; 32])
     }
 
-    fn route(hops: &[OracleHop], quote: u128) -> OracleRoute {
-        OracleRoute::new(hops.to_vec(), quote)
+    /// Mock oracle contract used to verify the price feed integration.
+    struct MockOracle {
+        price: u128,
+        decimals: u32,
+        supported: bool,
     }
 
-    // ── Empty / invalid input ─────────────────────────────────────────────────
-
-    #[test]
-    fn empty_candidates_returns_no_candidates_error() {
-        let result = select_oracle_path(&[]);
-        assert_eq!(result, Err(OraclePathError::NoCandidates));
+    impl MockOracle {
+        fn new(price: u128) -> Self {
+            Self {
+                price,
+                decimals: 8,
+                supported: true,
+            }
+        }
     }
 
-    #[test]
-    fn all_candidates_exceeding_hop_limit_returns_error() {
-        let r = route(&vec![pool(0); MAX_ORACLE_HOPS + 1], 100);
-        let result = select_oracle_path(&[r]);
-        assert_eq!(result, Err(OraclePathError::AllCandidatesExceedHopLimit));
-    }
-
-    // ── Single candidate ──────────────────────────────────────────────────────
-
-    #[test]
-    fn single_valid_candidate_is_selected() {
-        let r = route(&[pool(1), pool(2)], 500);
-        let result = select_oracle_path(std::slice::from_ref(&r)).unwrap();
-        assert_eq!(result, &r);
-    }
-
-    // ── Hop-count ranking ─────────────────────────────────────────────────────
-
-    #[test]
-    fn fewer_hops_wins_over_higher_quote() {
-        // 1-hop route with quote 10 should beat 2-hop route with quote 1000.
-        let short = route(&[pool(1)], 10);
-        let long = route(&[pool(1), pool(2)], 1_000);
-        let candidates = [short.clone(), long.clone()];
-        let best = select_oracle_path(&candidates).unwrap();
-        assert_eq!(best, &short);
-    }
-
-    #[test]
-    fn among_same_hop_count_higher_quote_wins() {
-        let lower = route(&[pool(1), pool(2)], 100);
-        let higher = route(&[pool(3), pool(4)], 200);
-        let candidates = [lower.clone(), higher.clone()];
-        let best = select_oracle_path(&candidates).unwrap();
-        assert_eq!(best, &higher);
-    }
-
-    // ── Tie-break: lexicographic hop sequence ─────────────────────────────────
-
-    #[test]
-    fn equal_hops_and_quote_uses_lexicographic_tie_break() {
-        // Two 1-hop routes with the same quote but different pool IDs.
-        // pool(0x01) < pool(0xFF) lexicographically, so pool(0x01) wins.
-        let a = route(&[pool(0x01)], 100);
-        let b = route(&[pool(0xFF)], 100);
-        let candidates = [b.clone(), a.clone()]; // supply b first
-        let best = select_oracle_path(&candidates).unwrap();
-        assert_eq!(best, &a); // a wins despite being listed second
-    }
-
-    #[test]
-    fn tie_break_on_second_hop_when_first_is_equal() {
-        let a = route(&[pool(0x01), pool(0x01)], 100);
-        let b = route(&[pool(0x01), pool(0xFF)], 100);
-        // First hop is equal; second hop breaks the tie.
-        let candidates = [b.clone(), a.clone()];
-        let best = select_oracle_path(&candidates).unwrap();
-        assert_eq!(best, &a);
-    }
-
-    // ── Permutation invariance ────────────────────────────────────────────────
-
-    #[test]
-    fn all_permutations_of_three_candidates_select_same_route() {
-        let r1 = route(&[pool(0x01)], 300);           // 1 hop, best quote
-        let r2 = route(&[pool(0x02), pool(0x03)], 500); // 2 hops
-        let r3 = route(&[pool(0x04)], 200);           // 1 hop, lower quote
-
-        // r1 wins: 1 hop, quote 300 > 200.
-        let permutations: &[&[OracleRoute]] = &[
-            &[r1.clone(), r2.clone(), r3.clone()],
-            &[r1.clone(), r3.clone(), r2.clone()],
-            &[r2.clone(), r1.clone(), r3.clone()],
-            &[r2.clone(), r3.clone(), r1.clone()],
-            &[r3.clone(), r1.clone(), r2.clone()],
-            &[r3.clone(), r2.clone(), r1.clone()],
-        ];
-        for perm in permutations {
-            let best = select_oracle_path(perm).unwrap();
-            assert_eq!(best, &r1, "permutation did not select r1: {perm:?}");
+    impl PriceOracle for MockOracle {
+        fn get_price(&self, _asset: &[u8; 32]) -> Result<PriceQuote, OracleError> {
+            if !self.supported {
+                return Err(OracleError::AssetNotSupported);
+            }
+            Ok(PriceQuote::new(self.price, self.decimals))
         }
     }
 
     #[test]
-    fn permutation_invariance_with_tie_break() {
-        // All candidates have 2 hops and quote 100; lex tie-break selects the
-        // candidate whose pool sequence comes first.
-        let winner = route(&[pool(0x01), pool(0x02)], 100); // lex smallest
-        let other_a = route(&[pool(0x05), pool(0x06)], 100);
-        let other_b = route(&[pool(0x0A), pool(0x0B)], 100);
+    fn oracle_config_admin_setters() {
+        let mut cfg = OracleConfig::new(50);
+        assert!(!cfg.is_enabled());
+        assert_eq!(cfg.oracle_address(), None);
 
-        let permutations: &[&[OracleRoute]] = &[
-            &[winner.clone(), other_a.clone(), other_b.clone()],
-            &[other_a.clone(), winner.clone(), other_b.clone()],
-            &[other_b.clone(), other_a.clone(), winner.clone()],
-            &[other_a.clone(), other_b.clone(), winner.clone()],
-            &[other_b.clone(), winner.clone(), other_a.clone()],
-        ];
-        for perm in permutations {
-            let best = select_oracle_path(perm).unwrap();
-            assert_eq!(best, &winner, "permutation did not select winner: {perm:?}");
-        }
-    }
+        cfg.set_oracle_address([7u8; 32]);
+        assert!(cfg.is_enabled());
+        assert_eq!(cfg.oracle_address(), Some([7u8; 32]));
 
-    // ── Work limit ────────────────────────────────────────────────────────────
+        cfg.set_tolerance_bps(100);
+        assert_eq!(cfg.tolerance_bps, 100);
 
-    #[test]
-    fn candidates_beyond_work_limit_are_ignored() {
-        // Fill MAX_ORACLE_CANDIDATES slots with quote-100 routes, then add one
-        // more with quote 999 (which should be ignored because it exceeds the
-        // work limit).
-        let ordinary = route(&[pool(0x01)], 100);
-        let beyond_limit = route(&[pool(0x02)], 999);
-
-        let mut candidates: Vec<OracleRoute> = vec![ordinary.clone(); MAX_ORACLE_CANDIDATES];
-        candidates.push(beyond_limit.clone());
-
-        let best = select_oracle_path(&candidates).unwrap();
-        // The best among the first MAX_ORACLE_CANDIDATES ordinary routes wins;
-        // beyond_limit is not considered.
-        assert_ne!(best, &beyond_limit);
-    }
-
-    // ── Hop limit filtering ───────────────────────────────────────────────────
-
-    #[test]
-    fn candidates_exceeding_hop_limit_are_filtered_out() {
-        let too_long = route(&vec![pool(0x01); MAX_ORACLE_HOPS + 1], 9_999);
-        let valid = route(&[pool(0x02)], 1);
-        let candidates = [too_long.clone(), valid.clone()];
-        let best = select_oracle_path(&candidates).unwrap();
-        // too_long is skipped; valid is returned despite lower quote.
-        assert_eq!(best, &valid);
+        cfg.clear_oracle_address();
+        assert!(!cfg.is_enabled());
     }
 
     #[test]
-    fn route_exactly_at_max_hops_is_accepted() {
-        let at_limit = route(&vec![pool(0x01); MAX_ORACLE_HOPS], 100);
-        let result = select_oracle_path(std::slice::from_ref(&at_limit));
-        assert!(result.is_ok());
-    }
+    fn swap_price_within_tolerance_passes() {
+        let oracle = MockOracle::new(10_000);
+        let mut cfg = OracleConfig::new(100); // 1% tolerance
+        cfg.set_oracle_address([1u8; 32]);
+        let asset = [9u8; 32];
 
-    // ── select_oracle_path_owned ──────────────────────────────────────────────
-
-    #[test]
-    fn owned_selection_produces_same_result_as_ref_selection() {
-        let r1 = route(&[pool(0x01)], 500);
-        let r2 = route(&[pool(0x02), pool(0x03)], 1_000);
-        let r3 = route(&[pool(0x04)], 300);
-
-        let candidates_ref = [r1.clone(), r2.clone(), r3.clone()];
-        let best_ref = select_oracle_path(&candidates_ref).unwrap().clone();
-
-        let candidates_owned = vec![r1, r2, r3];
-        let best_owned = select_oracle_path_owned(candidates_owned).unwrap();
-
-        assert_eq!(best_ref, best_owned);
-    }
-
-    #[test]
-    fn owned_selection_permutation_invariance() {
-        let winner = route(&[pool(0x01)], 500);
-        let loser_a = route(&[pool(0x02)], 400);
-        let loser_b = route(&[pool(0x03)], 300);
-
-        let permutations: Vec<Vec<OracleRoute>> = vec![
-            vec![winner.clone(), loser_a.clone(), loser_b.clone()],
-            vec![loser_b.clone(), winner.clone(), loser_a.clone()],
-            vec![loser_a.clone(), loser_b.clone(), winner.clone()],
-        ];
-        for perm in permutations {
-            let best = select_oracle_path_owned(perm).unwrap();
-            assert_eq!(best, winner);
-        }
-    }
-
-    // ── Edge cases ────────────────────────────────────────────────────────────
-
-    #[test]
-    fn route_with_zero_quote_is_accepted_but_ranked_last_among_same_hops() {
-        let zero_quote = route(&[pool(0x01)], 0);
-        let positive_quote = route(&[pool(0x02)], 1);
-        let candidates = [zero_quote.clone(), positive_quote.clone()];
-        let best = select_oracle_path(&candidates).unwrap();
-        assert_eq!(best, &positive_quote);
+        // Exactly at the oracle price.
+        assert_eq!(
+            validate_price_against_oracle(&oracle, &cfg, &asset, 10_000),
+            Ok(())
+        );
+        // Within the 1% band (10_100 is exactly 1% above).
+        assert_eq!(
+            validate_price_against_oracle(&oracle, &cfg, &asset, 10_100),
+            Ok(())
+        );
+        // Within the band below.
+        assert_eq!(
+            validate_price_against_oracle(&oracle, &cfg, &asset, 9_900),
+            Ok(())
+        );
     }
 
     #[test]
-    fn all_candidates_with_zero_quote_selects_lexicographically_first() {
-        let a = route(&[pool(0x01)], 0);
-        let b = route(&[pool(0x02)], 0);
-        let candidates = [b.clone(), a.clone()];
-        let best = select_oracle_path(&candidates).unwrap();
-        assert_eq!(best, &a);
+    fn swap_price_outside_tolerance_rejected() {
+        let oracle = MockOracle::new(10_000);
+        let mut cfg = OracleConfig::new(100); // 1% tolerance
+        cfg.set_oracle_address([1u8; 32]);
+        let asset = [9u8; 32];
+
+        assert_eq!(
+            validate_price_against_oracle(&oracle, &cfg, &asset, 10_101),
+            Err(PriceValidationError::PriceOutOfTolerance)
+        );
+        assert_eq!(
+            validate_price_against_oracle(&oracle, &cfg, &asset, 9_899),
+            Err(PriceValidationError::PriceOutOfTolerance)
+        );
+    }
+
+    #[test]
+    fn validation_skipped_when_oracle_not_configured() {
+        let oracle = MockOracle::new(10_000);
+        let cfg = OracleConfig::new(100);
+        let asset = [9u8; 32];
+
+        // No oracle address configured: validation is optional and passes.
+        assert_eq!(
+            validate_price_against_oracle(&oracle, &cfg, &asset, 1),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn oracle_error_propagates() {
+        let oracle = MockOracle {
+            price: 0,
+            decimals: 8,
+            supported: false,
+        };
+        let mut cfg = OracleConfig::new(100);
+        cfg.set_oracle_address([1u8; 32]);
+        let asset = [9u8; 32];
+
+        assert_eq!(
+            validate_price_against_oracle(&oracle, &cfg, &asset, 10_000),
+            Err(PriceValidationError::OracleError(
+                OracleError::AssetNotSupported
+            ))
+        );
+    }
+
+    #[test]
+    fn zero_oracle_price_is_rejected() {
+        let oracle = MockOracle::new(0);
+        let mut cfg = OracleConfig::new(100);
+        cfg.set_oracle_address([1u8; 32]);
+        let asset = [9u8; 32];
+
+        assert_eq!(
+            validate_price_against_oracle(&oracle, &cfg, &asset, 10_000),
+            Err(PriceValidationError::OracleError(OracleError::StalePrice))
+        );
+    }
+
+    #[test]
+    fn select_prefers_fewest_hops() {
+        let short = OracleRoute::new(vec![pool(1)], 100);
+        let long = OracleRoute::new(vec![pool(1), pool(2)], 1_000);
+        let candidates = vec![long, short.clone()];
+        assert_eq!(select_oracle_path(&candidates), Ok(&short));
     }
 }

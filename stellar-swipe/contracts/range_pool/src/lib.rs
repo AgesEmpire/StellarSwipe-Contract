@@ -406,4 +406,69 @@ impl RangePool {
         let base = base.ok_or(Error::WindowTooLong)?;
         Ok(at(&latest, now).wrapping_sub(at(&base, start)) / i128::from(window_seconds))
     }
+
+    /// Returns liquidity tracked for a specific LP range position.
+    pub fn get_position(
+        env: Env,
+        owner: Address,
+        lower_tick: i32,
+        upper_tick: i32,
+    ) -> i128 {
+        liquidity_of(&env, &PositionKey { owner, lower_tick, upper_tick })
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{token, Env};
+
+    fn setup() -> (Env, RangePoolClient<'static>, Address, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let t0 = env.register_stellar_asset_contract_v2(admin.clone()).address();
+        let t1 = env.register_stellar_asset_contract_v2(admin.clone()).address();
+        // ensure token0 < token1 ordering not required by constructor, but keep stable
+        let (token0, token1) = (t0.clone(), t1.clone());
+        let pool_id = env.register(RangePool, (token0.clone(), token1.clone(), 0i32));
+        let client = RangePoolClient::new(&env, &pool_id);
+        (env, client, token0, token1, admin)
+    }
+
+    #[test]
+    fn concentrated_liquidity_active_only_in_range() {
+        let (env, client, token0, token1, _admin) = setup();
+        let lp = Address::generate(&env);
+        token::StellarAssetClient::new(&env, &token0).mint(&lp, &1_000_000_000);
+        token::StellarAssetClient::new(&env, &token1).mint(&lp, &1_000_000_000);
+
+        // In-range position around tick 0.
+        let (in0, in1) = client.mint_position(&lp, &-100, &100, &1_000_000);
+        assert!(in0 > 0 && in1 > 0);
+        assert_eq!(client.active_liquidity(), 1_000_000);
+        assert_eq!(client.get_position(&lp, &-100, &100), 1_000_000);
+
+        // Out-of-range position (above current price): only token0 required, not active.
+        let lp2 = Address::generate(&env);
+        token::StellarAssetClient::new(&env, &token0).mint(&lp2, &1_000_000_000);
+        token::StellarAssetClient::new(&env, &token1).mint(&lp2, &1_000_000_000);
+        let (o0, o1) = client.mint_position(&lp2, &1000, &2000, &500_000);
+        assert!(o0 > 0);
+        assert_eq!(o1, 0);
+        // Active liquidity at current price should remain unchanged.
+        assert_eq!(client.active_liquidity(), 1_000_000);
+        assert_eq!(client.get_position(&lp2, &1000, &2000), 500_000);
+
+        // Out-of-range position below current price: only token1 required, not active.
+        let lp3 = Address::generate(&env);
+        token::StellarAssetClient::new(&env, &token0).mint(&lp3, &1_000_000_000);
+        token::StellarAssetClient::new(&env, &token1).mint(&lp3, &1_000_000_000);
+        let (b0, b1) = client.mint_position(&lp3, &-2000, &-1000, &250_000);
+        assert_eq!(b0, 0);
+        assert!(b1 > 0);
+        assert_eq!(client.active_liquidity(), 1_000_000);
+        assert_eq!(client.get_position(&lp3, &-2000, &-1000), 250_000);
+    }
 }
