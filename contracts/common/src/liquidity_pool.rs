@@ -339,6 +339,14 @@ pub struct LiquidityPool {
     pub accumulated_fee_a: i128,
     /// Accumulated swap fees collected for token B.
     pub accumulated_fee_b: i128,
+    /// Issue #1562: multi-token pool support (number of tokens; 2 = legacy A/B).
+    pub token_count: u32,
+    /// Issue #1561: rebalance deviation threshold in bps (0 = disabled).
+    pub rebalance_threshold_bps: u32,
+    /// Issue #1561: temporary fee boost in bps when imbalanced.
+    pub rebalance_fee_boost_bps: u32,
+    /// Issue #1560: whitelist mode enabled flag.
+    pub whitelist_enabled: bool,
     /// Native decimal precision of token A (read from its contract).
     pub decimals_a: u32,
     /// Native decimal precision of token B (read from its contract).
@@ -356,6 +364,7 @@ impl LiquidityPool {
     pub fn new() -> Self {
         Self {
             fee_bps: DEFAULT_FEE_BPS,
+            token_count: 2,
             flash_loan_fee_bps: DEFAULT_FLASH_LOAN_FEE_BPS,
             ..Self::default()
         }
@@ -417,6 +426,32 @@ impl LiquidityPool {
             / 10_000;
         Ok(fee)
     }
+
+    /// Issue #1561: configure rebalance threshold and fee boost (bps).
+    pub fn set_rebalance_params(&mut self, threshold_bps: u32, fee_boost_bps: u32) {
+        self.rebalance_threshold_bps = threshold_bps;
+        self.rebalance_fee_boost_bps = fee_boost_bps;
+    }
+
+    /// Issue #1561: check if pool is imbalanced beyond threshold (2-token simplified).
+    pub fn is_imbalanced(&self) -> bool {
+        if self.rebalance_threshold_bps == 0 || self.reserve_a <= 0 || self.reserve_b <= 0 {
+            return false;
+        }
+        let (max_res, min_res) = if self.reserve_a >= self.reserve_b {
+            (self.reserve_a, self.reserve_b)
+        } else {
+            (self.reserve_b, self.reserve_a)
+        };
+        let deviation_bps = ((max_res - min_res) * 10_000) / max_res;
+        (deviation_bps as u32) > self.rebalance_threshold_bps
+    }
+
+    /// Issue #1560: enable/disable whitelist-gated mode.
+    pub fn set_whitelist_mode(&mut self, enabled: bool) {
+        self.whitelist_enabled = enabled;
+    }
+}
 
     /// Return the accumulated fees collected for token A and token B.
     pub fn accumulated_fees(&self) -> (i128, i128) {
