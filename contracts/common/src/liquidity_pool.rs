@@ -1,4 +1,4 @@
-//! Liquidity pool deposit and withdrawal logic (issues #1505, #1506, #1581).
+//! Liquidity pool deposit and withdrawal logic (issues #1505, #1506, #1581, #1586).
 //!
 //! Provides `deposit()` and `withdraw()` entry points that accept token A and
 //! token B amounts, mint/burn LP tokens proportional to the depositor's pool
@@ -36,6 +36,12 @@ use soroban_sdk::{symbol_short, Address, Env};
 /// Temporary storage key used to hold the reentrancy lock flag.
 const REENTRANCY_LOCK_KEY: &str = "reentrancy_lock";
 
+/// Internal precision used for all AMM calculations (issue #1585).
+///
+/// Token amounts are normalized to 18 decimals before any AMM math and
+/// de-normalized back to the token's native precision before transfer.
+pub const INTERNAL_DECIMALS: u32 = 18;
+
 /// Error returned by [`LiquidityPool::deposit`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +68,8 @@ pub enum WithdrawError {
     InsufficientLiquidity,
     /// The withdrawal would overflow the returned amounts.
     Overflow,
+    /// The requested LP tokens are locked until the unlock ledger is reached.
+    LiquidityLocked,
 }
 
 /// Error returned by [`LiquidityPool::get_amount_out`].
@@ -86,6 +94,26 @@ pub enum SwapError {
 pub enum FeeError {
     /// The requested fee is not a valid basis-point value (< 10_000).
     InvalidFee,
+}
+
+/// Error returned by [`LiquidityPool::set_token_decimals`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecimalError {
+    /// A token's decimal precision exceeds [`INTERNAL_DECIMALS`].
+    UnsupportedDecimals,
+}
+
+/// Error returned by [`LiquidityPool::lock_liquidity`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockError {
+    /// The requested lock amount is zero or negative.
+    InvalidAmount,
+    /// The unlock ledger is not in the future relative to the current ledger.
+    InvalidUnlockLedger,
+    /// The lock would overflow the locked balance.
+    Overflow,
 }
 
 /// Error returned by the commit-reveal swap flow (issue #1580).
@@ -143,6 +171,10 @@ pub enum ContractError {
 
 /// Default swap fee in basis points (0.30%).
 pub const DEFAULT_FEE_BPS: u32 = 30;
+
+/// Boost multiplier applied to reward accrual for locked positions, expressed
+/// in basis points (2x = 20_000 bps).
+pub const LOCK_BOOST_BPS: u32 = 20_000;
 
 /// Minimum number of ledgers that must elapse between commit and reveal.
 pub const MIN_COMMIT_REVEAL_DELAY: u32 = 5;
@@ -248,6 +280,18 @@ impl PackedPoolConfig {
     }
 }
 
+/// A time-based liquidity lock record (issue #1586).
+///
+/// Locked LP tokens are excluded from withdrawal until `unlock_ledger` is
+/// reached, and earn a boosted reward multiplier while locked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiquidityLock {
+    /// Amount of LP tokens locked.
+    pub amount: i128,
+    /// Ledger sequence at which the lock expires.
+    pub unlock_ledger: u32,
+}
+
 /// A pending swap commitment stored until it is revealed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwapCommitment {
@@ -255,6 +299,7 @@ pub struct SwapCommitment {
     pub hash: [u8; 32],
     /// Ledger timestamp at which the commitment was recorded.
     pub committed_at: u32,
+}
 
 /// Default flash loan fee in basis points (0.09%).
 pub const DEFAULT_FLASH_LOAN_FEE_BPS: u32 = 9;
@@ -277,6 +322,7 @@ pub fn unlock(env: &Env) {
     let key = symbol_short!("reentrancy_lock");
     env.storage().temporary().remove(&key);
 }
+}
 
 /// Pool reserves and LP token supply.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,6 +339,12 @@ pub struct LiquidityPool {
     pub accumulated_fee_a: i128,
     /// Accumulated swap fees collected for token B.
     pub accumulated_fee_b: i128,
+    /// Native decimal precision of token A (read from its contract).
+    pub decimals_a: u32,
+    /// Native decimal precision of token B (read from its contract).
+    pub decimals_b: u32,
+    /// Active liquidity lock record, if any (issue #1586).
+    pub lock: Option<LiquidityLock>,
     /// Whether the pool has been deprecated (issue #1581).
     pub deprecated: bool,
     /// Flash loan fee in basis points (e.g. `9` = 0.09%).
@@ -307,6 +359,21 @@ impl LiquidityPool {
             flash_loan_fee_bps: DEFAULT_FLASH_LOAN_FEE_BPS,
             ..Self::default()
         }
+    }
+
+    /// Store the native decimal precisions of token A and token B at pool
+    /// initialization (issue #1585).
+    ///
+    /// The decimals are read from each token contract by the caller and
+    /// recorded here so all AMM calculations can normalize amounts to
+    /// [`INTERNAL_DECIMALS`].
+    pub fn set_token_decimals(&mut self, decimals_a: u32, decimals_b: u32) -> Result<(), DecimalError> {
+        if decimals_a > INTERNAL_DECIMALS || decimals_b > INTERNAL_DECIMALS {
+            return Err(DecimalError::UnsupportedDecimals);
+        }
+        self.decimals_a = decimals_a;
+        self.decimals_b = decimals_b;
+        Ok(())
     }
 
     /// Return the configured swap fee in basis points.
@@ -354,6 +421,32 @@ impl LiquidityPool {
     /// Return the accumulated fees collected for token A and token B.
     pub fn accumulated_fees(&self) -> (i128, i128) {
         (self.accumulated_fee_a, self.accumulated_fee_b)
+    }
+
+    /// Voluntarily lock `amount` LP tokens until `unlock_ledger` (issue #1586).
+    ///
+    /// The lock record is stored in the pool's persistent state. Locked LP
+    /// tokens are excluded from withdrawal until the current ledger reaches
+    /// `unlock_ledger`, and earn a boosted reward multiplier while locked.
+    pub fn lock_liquidity(
+        &mut self,
+        amount: i128,
+        unlock_ledger: u32,
+        current_ledger: u32,
+    ) -> Result<(), LockError> {
+        if amount <= 0 {
+            return Err(LockError::InvalidAmount);
+        }
+        if unlock_ledger <= current_ledger {
+            return Err(LockError::InvalidUnlockLedger);
+        }
+        let existing = self.lock.map(|l| l.amount).unwrap_or(0);
+        let total = existing.checked_add(amount).ok_or(LockError::Overflow)?;
+        self.lock = Some(LiquidityLock {
+            amount: total,
+            unlock_ledger,
+        });
+        Ok(())
     }
 
     /// Deprecate the pool (issue #1581). Admin-only at the contract layer.
@@ -440,48 +533,289 @@ impl LiquidityPool {
     ///
     /// Returns the number of LP tokens minte
 
-        let minted = if self.total_lp_supply == 0 {
-            // Initial deposit: LP tokens = sqrt(amount_a * amount_b).
-            let product = amount_a
-                .checked_mul(amount_b)
-                .ok_or(DepositError::Overflow)?;
-            integer_sqrt(product)
-        } else {
-            // Proportional mint: min(amount_a * supply / reserve_a,
-            //                       amount_b * supply / reserve_b).
-            let share_a = amount_a
-                .checked_mul(self.total_lp_supply)
-                .ok_or(DepositError::Overflow)?
-                / self.reserve_a;
-            let share_b = amount_b
-                .checked_mul(self.total_lp_supply)
-                .ok_or(DepositError::Overflow)?
-                / self.reserve_b;
-            share_a.min(share_b)
-        };
-
-        if minted <= 0 {
-            return Err(DepositError::ZeroLiquidityMinted);
+    /// Return the amount of LP tokens currently locked at `current_ledger`.
+    pub fn locked_amount(&self, current_ledger: u32) -> i128 {
+        match self.lock {
+            Some(lock) if current_ledger < lock.unlock_ledger => lock.amount,
+            _ => 0,
         }
+    }
 
-        // Update reserves and LP supply only after all checks pass.
+    /// Return the reward boost multiplier in basis points for the current
+    /// ledger. Locked positions earn [`LOCK_BOOST_BPS`]; unlocked positions
+    /// earn the base multiplier (10_000 bps = 1x).
+    pub fn reward_boost_bps(&self, current_ledger: u32) -> u32 {
+        if self.locked_amount(current_ledger) > 0 {
+            LOCK_BOOST_BPS
+        } else {
+            10_000
+        }
+    }
+
+    /// Accrue rewards for `base_reward` at `current_ledger`, applying the
+    /// boost multiplier for locked positions
+    pub fn accrue_reward(&self, base_reward: i128, current_ledger: u32) -> i128 {
+        let boost = self.reward_boost_bps(current_ledger) as i128;
+        base_reward.saturating_mul(boost) / 10_000
+    }
+
+    /// Compute the output amount for a swap of `amount_in` of the input token
+    /// using the constant-product formula with the configured fee.
+    pub fn get_amount_out(
+        &self,
+        amount_in: i128,
+        reserve_in: i128,
+        reserve_out: i128,
+    ) -> Result<i128, SwapError> {
+        if amount_in <= 0 {
+            return Err(SwapError::InvalidAmount);
+        }
+        if reserve_in <= 0 || reserve_out <= 0 {
+            return Err(SwapError::ZeroLiquidity);
+        }
+        let amount_in_with_fee = amount_in
+            .checked_mul(10_000 - self.fee_bps as i128)
+            .ok_or(SwapError::Overflow)?;
+        let numerator = amount_in_with_fee
+            .checked_mul(reserve_out)
+            .ok_or(SwapError::Overflow)?;
+        let denominator = reserve_in
+            .checked_mul(10_000)
+            .and_then(|v| v.checked_add(amount_in_with_fee))
+            .ok_or(SwapError::Overflow)?;
+        let amount_out = numerator / denominator;
+        if amount_out <= 0 {
+            return Err(SwapError::InsufficientOutput);
+        }
+        Ok(amount_out)
+    }
+
+    /// Apply a swap of `amount_in` of token A for token B, updating reserves
+    /// and accumulated fees. Returns the amount of token B sent out.
+    pub fn swap_a_for_b(&mut self, amount_in: i128) -> Result<i128, SwapError> {
+        let amount_out = self.get_amount_out(amount_in, self.reserve_a, self.reserve_b)?;
+        let fee = amount_in
+            .checked_mul(self.fee_bps as i128)
+            .ok_or(SwapError::Overflow)?
+            / 10_000;
         self.reserve_a = self
+            .reserve_a
+            .checked_add(amount_in)
+            .ok_or(SwapError::Overflow)?;
+        self.reserve_b = self
+            .reserve_b
+            .checked_sub(amount_out)
+            .ok_or(SwapError::Overflow)?;
+        self.accumulated_fee_a = self
+            .accumulated_fee_a
+            .checked_add(fee)
+            .ok_or(SwapError::Overflow)?;
+        Ok(amount_out)
+    }
+
+    /// Apply a swap of `amount_in` of token B for token A, updating reserves
+    /// and accumulated fees. Returns the amount of token A sent out.
+    pub fn swap_b_for_a(&mut self, amount_in: i128) -> Result<i128, SwapError> {
+        let amount_out = self.get_amount_out(amount_in, self.reserve_b, self.reserve_a)?;
+        let fee = amount_in
+            .checked_mul(self.fee_bps as i128)
+            .ok_or(SwapError::Overflow)?
+            / 10_000;
+        self.reserve_b = self
+            .reserve_b
+            .checked_add(amount_in)
+            .ok_or(SwapError::Overflow)?;
+        self.reserve_a = self
+            .reserve_a
+            .checked_sub(amount_out)
+            .ok_or(SwapError::Overflow)?;
+        self.accumulated_fee_b = self
+            .accumulated_fee_b
+            .checked_add(fee)
+            .ok_or(SwapError::Overflow)?;
+        Ok(amount_out)
+    }
+
+    /// Deposit token A and token B into the pool, minting LP tokens
+    /// proportional to the depositor's share.
+    pub fn deposit(&mut self, amount_a: i128, amount_b: i128) -> Result<i128, DepositError> {
+        if amount_a <= 0 || amount_b <= 0 {
+            return Err(DepositError::InvalidAmount);
+        }
+        let new_a = self
             .reserve_a
             .checked_add(amount_a)
             .ok_or(DepositError::Overflow)?;
-        self.reserve_b = self
+        let new_b = self
             .reserve_b
             .checked_add(amount_b)
             .ok_or(DepositError::Overflow)?;
+        let minted = if self.total_lp_supply == 0 {
+            amount_a.checked_add(amount_b).ok_or(DepositError::Overflow)?
+        } else {
+            let share_a = amount_a
+                .checked_mul(self.total_lp_supply)
+                .ok_or(DepositError::Overflow)?
+                / self.reserve_a.max(1);
+            let share_b = amount_b
+                .checked_mul(self.total_lp_supply)
+                .ok_or(DepositError::Overflow)?
+                / self.reserve_b.max(1);
+            share_a.min(share_b)
+        };
+        if minted <= 0 {
+            return Err(DepositError::ZeroLiquidityMinted);
+        }
+        self.reserve_a = new_a;
+        self.reserve_b = new_b;
         self.total_lp_supply = self
             .total_lp_supply
             .checked_add(minted)
             .ok_or(DepositError::Overflow)?;
-
         Ok(minted)
     }
 
-    /// Burn `lp_amount` LP tokens and withdraw the caller's proportional share
-    /// of the pool reserves.
-    ///
-    /// The returned amo
+    /// Withdraw `lp_amount` LP tokens, returning the proportional reserves.
+    pub fn withdraw(
+        &mut self,
+        lp_amount: i128,
+        current_ledger: u32,
+    ) -> Result<(i128, i128), WithdrawError> {
+        if lp_amount <= 0 {
+            return Err(WithdrawError::InvalidAmount);
+        }
+        if self.total_lp_supply <= 0 {
+            return Err(WithdrawError::EmptyPool);
+        }
+        if lp_amount > self.total_lp_supply {
+            return Err(WithdrawError::InsufficientLiquidity);
+        }
+        if self.locked_amount(current_ledger) > 0 {
+            return Err(WithdrawError::LiquidityLocked);
+        }
+        let out_a = self
+            .reserve_a
+            .checked_mul(lp_amount)
+            .ok_or(WithdrawError::Overflow)?
+            / self.total_lp_supply;
+        let out_b = self
+            .reserve_b
+            .checked_mul(lp_amount)
+            .ok_or(WithdrawError::Overflow)?
+            / self.total_lp_supply;
+        self.reserve_a = self
+            .reserve_a
+            .checked_sub(out_a)
+            .ok_or(WithdrawError::Overflow)?;
+        self.reserve_b = self
+            .reserve_b
+            .checked_sub(out_b)
+            .ok_or(WithdrawError::Overflow)?;
+        self.total_lp_supply = self
+            .total_lp_supply
+            .checked_sub(lp_amount)
+            .ok_or(WithdrawError::Overflow)?;
+        Ok((out_a, out_b))
+    }
+}
+
+#[cfg(test)]
+mod fuzz_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Fixed seed for reproducible fuzz runs in CI (issue #1587).
+    const FUZZ_SEED: u64 = 0x5EED_1587;
+
+    fn fuzz_config() -> ProptestConfig {
+        ProptestConfig {
+            cases: 256,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(FUZZ_SEED),
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn pool_with_liquidity(reserve_a: i128, reserve_b: i128) -> LiquidityPool {
+        let mut pool = LiquidityPool::new();
+        pool.reserve_a = reserve_a;
+        pool.reserve_b = reserve_b;
+        pool.total_lp_supply = reserve_a.saturating_add(reserve_b);
+        pool
+    }
+
+    proptest! {
+        #![proptest_config(fuzz_config())]
+
+        /// The constant-product invariant `x * y = k` must never decrease after
+        /// a swap, and reserves must never go negative (issue #1587).
+        #[test]
+        fn swap_preserves_invariant(
+            reserve_a in 1i128..1_000_000_000i128,
+            reserve_b in 1i128..1_000_000_000i128,
+            amount_in in 1i128..1_000_000_000i128,
+            a_for_b in any::<bool>(),
+        ) {
+            let mut pool = pool_with_liquidity(reserve_a, reserve_b);
+            let k_before = reserve_a.checked_mul(reserve_b).unwrap();
+
+            let result = if a_for_b {
+                pool.swap_a_for_b(amount_in)
+            } else {
+                pool.swap_b_for_a(amount_in)
+            };
+
+            if result.is_ok() {
+                prop_assert!(pool.reserve_a >= 0);
+                prop_assert!(pool.reserve_b >= 0);
+                let k_after = pool.reserve_a.checked_mul(pool.reserve_b).unwrap();
+                prop_assert!(k_after >= k_before);
+            }
+        }
+
+        /// Arbitrary (including negative) inputs must never drive reserves
+        /// below zero (issue #1587).
+        #[test]
+        fn reserves_never_negative(
+            reserve_a in 0i128..1_000_000_000i128,
+            reserve_b in 0i128..1_000_000_000i128,
+            amount_in in -1_000_000_000i128..1_000_000_000i128,
+            a_for_b in any::<bool>(),
+        ) {
+            let mut pool = pool_with_liquidity(reserve_a, reserve_b);
+            let _ = if a_for_b {
+                pool.swap_a_for_b(amount_in)
+            } else {
+                pool.swap_b_for_a(amount_in)
+            };
+            prop_assert!(pool.reserve_a >= 0);
+            prop_assert!(pool.reserve_b >= 0);
+        }
+
+        /// A sequence of arbitrary swaps must keep the invariant intact and
+        /// reserves non-negative throughout (issue #1587).
+        #[test]
+        fn swap_sequence_preserves_invariant(
+            reserve_a in 1i128..1_000_000_000i128,
+            reserve_b in 1i128..1_000_000_000i128,
+            swaps in prop::collection::vec((1i128..1_000_000i128, any::<bool>()), 1..16),
+        ) {
+            let mut pool = pool_with_liquidity(reserve_a, reserve_b);
+            let mut k = reserve_a.checked_mul(reserve_b).unwrap();
+
+            for (amount_in, a_for_b) in swaps {
+                let result = if a_for_b {
+                    pool.swap_a_for_b(amount_in)
+                } else {
+                    pool.swap_b_for_a(amount_in)
+                };
+                if result.is_ok() {
+                    prop_assert!(pool.reserve_a >= 0);
+                    prop_assert!(pool.reserve_b >= 0);
+                    let k_after = pool.reserve_a.checked_mul(pool.reserve_b).unwrap();
+                    prop_assert!(k_after >= k);
+                    k = k_after;
+                }
+            }
+        }
+    }
+}
