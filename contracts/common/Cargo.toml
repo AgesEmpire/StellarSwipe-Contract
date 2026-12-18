@@ -38,6 +38,14 @@ path = "tests/liquidity_deposit_withdrawal.rs"
 name = "amm_invariants_fuzz"
 path = "tests/amm_invariants_fuzz.rs"
 
+[[test]]
+name = "pool_deprecation"
+path = "tests/pool_deprecation.rs"
+
+[[test]]
+name = "flash_loan"
+path = "tests/flash_loan.rs"
+
 [[bench]]
 name = "batch_authorization"
 harness = false
