@@ -64,8 +64,18 @@ pub enum Error {
     CallerNotAllowed = 10,
     InvalidFee = 11,
     FlashLoanNotRepaid = 12,
+    /// The token is on the admin-managed blacklist (issue #1568).
+    TokenBlacklisted = 13,
+    /// Storage is already at the current schema version (issue #1567).
+    AlreadyMigrated = 14,
+    /// No limit order exists for the given id (issue #1570).
+    OrderNotFound = 15,
+    /// The pool price has not reached the order's target price.
+    PriceNotReached = 16,
+    /// Only the order owner may cancel it.
+    NotOrderOwner = 17,
     /// The requested token pair is not served by this pool.
-    PoolNotFound = 13,
+    PoolNotFound = 18,
 }
 
 #[contracttype]
@@ -137,6 +147,54 @@ pub enum DataKey {
     RecentPrices,
     /// Whether adaptive slippage protection is enforced on `swap`.
     SlippageProtection,
+    /// Set membership for blacklisted token contracts (issue #1568).
+    Blacklist(Address),
+    /// Swap fees held outside the reserves until `compound` (issue #1569).
+    AccruedFees,
+    /// Storage schema version (issue #1567).
+    StorageVersion,
+    /// Pre-v2 config layout, read and removed by `migrate` (issue #1567).
+    LegacyConfig,
+    /// Limit orders keyed by id (issue #1570).
+    LimitOrder(u64),
+    NextOrderId,
+    /// Total token_in escrowed by open limit orders, per token.
+    OrderEscrow(Address),
+}
+
+/// Current storage schema version written by the constructor and `migrate`.
+pub const STORAGE_VERSION: u32 = 2;
+
+/// Config layout used by storage schema v1 (before stable pools existed).
+#[contracttype]
+#[derive(Clone)]
+pub struct LegacyConfigV1 {
+    pub admin: Address,
+    pub token_a: Address,
+    pub token_b: Address,
+    pub fee_bps: u32,
+    pub tolerance_bps: u32,
+}
+
+/// Swap fees accrued per pool token, not yet reinvested into reserves.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccruedFees {
+    pub a: i128,
+    pub b: i128,
+}
+
+/// A resting limit order. `target_price` is the minimum amount of `token_out`
+/// per unit of `token_in`, scaled by `PRICE_SCALE`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LimitOrder {
+    pub id: u64,
+    pub owner: Address,
+    pub token_in: Address,
+    pub token_out: Address,
+    pub amount_in: i128,
+    pub target_price: i128,
 }
 
 /// Cumulative and windowed pool statistics, per token.
@@ -260,6 +318,110 @@ fn pull(env: &Env, token: &Address, from: &Address, amount: i128) {
 
 fn push(env: &Env, token: &Address, to: &Address, amount: i128) {
     token::Client::new(env, token).transfer(&env.current_contract_address(), to, &amount);
+}
+
+fn is_token_blacklisted(env: &Env, token: &Address) -> bool {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Blacklist(token.clone()))
+        .unwrap_or(false)
+}
+
+fn ensure_not_blacklisted(env: &Env, token: &Address) -> Result<(), Error> {
+    if is_token_blacklisted(env, token) {
+        return Err(Error::TokenBlacklisted);
+    }
+    Ok(())
+}
+
+fn ensure_pool_tokens_allowed(env: &Env, config: &Config) -> Result<(), Error> {
+    ensure_not_blacklisted(env, &config.token_a)?;
+    ensure_not_blacklisted(env, &config.token_b)
+}
+
+fn get_accrued_fees(env: &Env) -> AccruedFees {
+    env.storage()
+        .instance()
+        .get(&DataKey::AccruedFees)
+        .unwrap_or(AccruedFees { a: 0, b: 0 })
+}
+
+fn order_escrow(env: &Env, token: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::OrderEscrow(token.clone()))
+        .unwrap_or(0)
+}
+
+fn set_order_escrow(env: &Env, token: &Address, amount: i128) {
+    let key = DataKey::OrderEscrow(token.clone());
+    let storage = env.storage().persistent();
+    storage.set(&key, &amount);
+    storage.extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+/// Tokens held by the contract that belong neither to the reserves nor to
+/// surplus: accrued swap fees and limit-order escrow.
+fn locked_outside_reserves(env: &Env, config: &Config, token: &Address) -> i128 {
+    let fees = get_accrued_fees(env);
+    let fee = if *token == config.token_a {
+        fees.a
+    } else if *token == config.token_b {
+        fees.b
+    } else {
+        0
+    };
+    fee + order_escrow(env, token)
+}
+
+/// Fee portion of a swap input at `fee_bps`.
+fn swap_fee(amount_in: i128, fee_bps: u32) -> Result<i128, Error> {
+    let net = mul_div(amount_in, BPS - i128::from(fee_bps), BPS)?;
+    amount_in.checked_sub(net).ok_or(Error::Overflow)
+}
+
+/// Output for `amount_in` of token a (`a_in`) or token b using the pool curve.
+fn pool_out(config: &Config, reserves: &Reserves, a_in: bool, amount_in: i128) -> Result<i128, Error> {
+    let (reserve_in, reserve_out) = if a_in {
+        (reserves.a, reserves.b)
+    } else {
+        (reserves.b, reserves.a)
+    };
+    if reserve_in <= 0 || reserve_out <= 0 {
+        return Err(Error::InsufficientLiquidity);
+    }
+    match config.pool_type {
+        PoolType::Stable => stable_out(reserve_in, reserve_out, amount_in, config.amp, config.fee_bps),
+        PoolType::ConstantProduct => cp_out(reserve_in, reserve_out, amount_in, config.fee_bps),
+    }
+}
+
+/// Book a swap: the input net of fee joins the reserves, the fee is set aside
+/// in `AccruedFees` for `compound`, and `out` leaves the output reserve.
+fn settle_swap(
+    env: &Env,
+    config: &Config,
+    reserves: &mut Reserves,
+    a_in: bool,
+    amount_in: i128,
+    out: i128,
+) -> Result<(), Error> {
+    let fee = swap_fee(amount_in, config.fee_bps)?;
+    let net = amount_in - fee;
+    let mut fees = get_accrued_fees(env);
+    if a_in {
+        reserves.a = reserves.a.checked_add(net).ok_or(Error::Overflow)?;
+        reserves.b = reserves.b.checked_sub(out).ok_or(Error::Overflow)?;
+        fees.a = fees.a.checked_add(fee).ok_or(Error::Overflow)?;
+    } else {
+        reserves.b = reserves.b.checked_add(net).ok_or(Error::Overflow)?;
+        reserves.a = reserves.a.checked_sub(out).ok_or(Error::Overflow)?;
+        fees.b = fees.b.checked_add(fee).ok_or(Error::Overflow)?;
+    }
+    let storage = env.storage().instance();
+    storage.set(&DataKey::Reserves, &*reserves);
+    storage.set(&DataKey::AccruedFees, &fees);
+    Ok(())
 }
 
 fn get_d(x: i128, y: i128, amp: u32) -> Result<i128, Error> {
@@ -559,6 +721,8 @@ impl PairPool {
         );
         // Default flash loan fee: 0.09% (9 bps)
         storage.set(&DataKey::FlashLoanFeeBps, &9u32);
+        storage.set(&DataKey::AccruedFees, &AccruedFees { a: 0, b: 0 });
+        storage.set(&DataKey::StorageVersion, &STORAGE_VERSION);
         let mut obs = soroban_sdk::Vec::new(&env);
         obs.push_back(TwapObservation {
             timestamp: env.ledger().timestamp(),
@@ -638,6 +802,7 @@ impl PairPool {
         if !is_a && token != config.token_b {
             return Err(Error::UnknownToken);
         }
+        ensure_not_blacklisted(&env, &token)?;
         let reserve = if is_a { reserves.a } else { reserves.b };
         if amount > reserve {
             return Err(Error::InsufficientLiquidity);
@@ -695,6 +860,7 @@ impl PairPool {
         if amount_a <= 0 || amount_b <= 0 {
             return Err(Error::InvalidAmount);
         }
+        ensure_pool_tokens_allowed(&env, &config)?;
         Self::sync_rewards(&env, &reserves);
         let (used_a, used_b, shares) = if reserves.total_shares == 0 {
             let shares = isqrt(amount_a.checked_mul(amount_b).ok_or(Error::Overflow)?);
@@ -806,8 +972,9 @@ impl PairPool {
         if amount_in <= 0 {
             return Err(Error::InvalidAmount);
         }
-        let (reserve_in, reserve_out, token_out) = if a_in {
-            (reserves.a, reserves.b, config.token_b.clone())
+        ensure_pool_tokens_allowed(&env, &config)?;
+        let token_out = if a_in {
+            config.token_b.clone()
         } else {
             (reserves.b, reserves.a, config.token_a.clone())
         };
@@ -975,6 +1142,7 @@ impl PairPool {
         if amount_in <= 0 {
             return Err(Error::InvalidAmount);
         }
+        let output = pool_out(&config, &reserves, a_in, amount_in)?;
         let (reserve_in, reserve_out) = if a_in {
             (reserves.a, reserves.b)
         } else {
@@ -1017,12 +1185,13 @@ impl PairPool {
         } else {
             config.token_a.clone()
         };
-        if token_out != expected_out {
+        if token_out != expected_out_token {
             return Err(Error::UnknownToken);
         }
         if amount_out <= 0 || max_amount_in <= 0 {
             return Err(Error::InvalidAmount);
         }
+        ensure_pool_tokens_allowed(&env, &config)?;
         let (reserve_in, reserve_out) = if a_in {
             (reserves.a, reserves.b)
         } else {
@@ -1089,6 +1258,7 @@ impl PairPool {
         if amount_in <= 0 {
             return Err(Error::InvalidAmount);
         }
+        ensure_pool_tokens_allowed(&env, &config)?;
         let (reserve_in, reserve_out, token_out) = if a_in {
             (reserves.a, reserves.b, config.token_b.clone())
         } else {
@@ -1115,8 +1285,9 @@ impl PairPool {
             token::Client::new(&env, &config.token_a).balance(&env.current_contract_address());
         let actual_b =
             token::Client::new(&env, &config.token_b).balance(&env.current_contract_address());
-        reserves.a = actual_a;
-        reserves.b = actual_b;
+        // Accrued fees and limit-order escrow are not part of the reserves.
+        reserves.a = actual_a - locked_outside_reserves(&env, &config, &config.token_a);
+        reserves.b = actual_b - locked_outside_reserves(&env, &config, &config.token_b);
         env.storage().instance().set(&DataKey::Reserves, &reserves);
         env.events().publish(
             (symbol_short!("sync"),),
@@ -1149,7 +1320,8 @@ impl PairPool {
             if rs.reward_token == token { rs.reward_reserve } else { 0 }
         } else { 0 };
         let held = token::Client::new(&env, &token).balance(&env.current_contract_address());
-        if amount > held - reserved - reward_reserved {
+        let locked = locked_outside_reserves(&env, &config, &token);
+        if amount > held - reserved - reward_reserved - locked {
             return Err(Error::ReservedForPool);
         }
         push(&env, &token, &recipient, amount);
@@ -1167,13 +1339,17 @@ impl PairPool {
         let contract = env.current_contract_address();
 
         let held_a = token::Client::new(&env, &config.token_a).balance(&contract);
-        let surplus_a = held_a.saturating_sub(reserves.a);
+        let surplus_a = held_a
+            .saturating_sub(reserves.a)
+            .saturating_sub(locked_outside_reserves(&env, &config, &config.token_a));
         if surplus_a > 0 {
             push(&env, &config.token_a, &recipient, surplus_a);
         }
 
         let held_b = token::Client::new(&env, &config.token_b).balance(&contract);
-        let surplus_b = held_b.saturating_sub(reserves.b);
+        let surplus_b = held_b
+            .saturating_sub(reserves.b)
+            .saturating_sub(locked_outside_reserves(&env, &config, &config.token_b));
         if surplus_b > 0 {
             push(&env, &config.token_b, &recipient, surplus_b);
         }
@@ -1195,6 +1371,7 @@ impl PairPool {
         if reward_rate < 0 {
             return Err(Error::InvalidAmount);
         }
+        ensure_not_blacklisted(&env, &reward_token)?;
         Self::sync_rewards(&env, &reserves);
         let mut rs = env
             .storage()
@@ -1226,6 +1403,7 @@ impl PairPool {
             .instance()
             .get::<_, RewardState>(&DataKey::RewardState)
             .ok_or(Error::InvalidConfig)?;
+        ensure_not_blacklisted(&env, &rs.reward_token)?;
         pull(&env, &rs.reward_token, &funder, amount);
         rs.reward_reserve = rs.reward_reserve.checked_add(amount).ok_or(Error::Overflow)?;
         env.storage().instance().set(&DataKey::RewardState, &rs);
@@ -1303,6 +1481,255 @@ impl PairPool {
         ur.reward_debt = new_shares * rs.acc_reward_per_share / PRECISION;
         env.storage().persistent().set(&key, &ur);
         env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    // -------- State migration (issue #1567) --------
+
+    /// Storage schema version. Storage written before versioning is v1.
+    pub fn storage_version(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::StorageVersion)
+            .unwrap_or(1)
+    }
+
+    /// Admin: migrate storage from schema v1 to the current version after a
+    /// contract upgrade. Reads the legacy `LegacyConfig` layout (if present)
+    /// and rewrites it as `Config`, backfills keys added since v1, and records
+    /// the new version so the migration can never run twice.
+    pub fn migrate(env: Env) -> Result<u32, Error> {
+        let storage = env.storage().instance();
+        let version: u32 = storage.get(&DataKey::StorageVersion).unwrap_or(1);
+        if version >= STORAGE_VERSION {
+            return Err(Error::AlreadyMigrated);
+        }
+        if let Some(legacy) = storage.get::<_, LegacyConfigV1>(&DataKey::LegacyConfig) {
+            legacy.admin.require_auth();
+            storage.set(
+                &DataKey::Config,
+                &Config {
+                    admin: legacy.admin,
+                    token_a: legacy.token_a,
+                    token_b: legacy.token_b,
+                    fee_bps: legacy.fee_bps,
+                    tolerance_bps: legacy.tolerance_bps,
+                    pool_type: PoolType::ConstantProduct,
+                    amp: 0,
+                },
+            );
+            storage.remove(&DataKey::LegacyConfig);
+        } else {
+            let config: Config = storage.get(&DataKey::Config).ok_or(Error::InvalidConfig)?;
+            config.admin.require_auth();
+        }
+        if !storage.has(&DataKey::Reserves) {
+            storage.set(
+                &DataKey::Reserves,
+                &Reserves {
+                    a: 0,
+                    b: 0,
+                    total_shares: 0,
+                },
+            );
+        }
+        if !storage.has(&DataKey::FlashLoanFeeBps) {
+            storage.set(&DataKey::FlashLoanFeeBps, &9u32);
+        }
+        if !storage.has(&DataKey::AccruedFees) {
+            storage.set(&DataKey::AccruedFees, &AccruedFees { a: 0, b: 0 });
+        }
+        let persistent = env.storage().persistent();
+        if !persistent.has(&DataKey::TwapObservations) {
+            let mut obs = soroban_sdk::Vec::new(&env);
+            obs.push_back(TwapObservation {
+                timestamp: env.ledger().timestamp(),
+                price_cumulative: 0,
+                price: 0,
+                last_ledger: env.ledger().sequence(),
+            });
+            persistent.set(&DataKey::TwapObservations, &obs);
+            persistent.extend_ttl(&DataKey::TwapObservations, TTL_THRESHOLD, TTL_EXTEND_TO);
+        }
+        storage.set(&DataKey::StorageVersion, &STORAGE_VERSION);
+        storage.extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        env.events()
+            .publish((symbol_short!("migrated"),), (version, STORAGE_VERSION));
+        Ok(STORAGE_VERSION)
+    }
+
+    // -------- Token blacklist (issue #1568) --------
+
+    /// Admin: blacklist a token contract. Swaps, deposits, flash loans,
+    /// limit orders and reward funding involving it are rejected.
+    pub fn add_to_blacklist(env: Env, token: Address) -> Result<(), Error> {
+        let (config, _) = load(&env)?;
+        config.admin.require_auth();
+        let key = DataKey::Blacklist(token.clone());
+        let storage = env.storage().persistent();
+        storage.set(&key, &true);
+        storage.extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        env.events().publish((symbol_short!("blk_add"), token), ());
+        Ok(())
+    }
+
+    /// Admin: remove a token from the blacklist.
+    pub fn remove_from_blacklist(env: Env, token: Address) -> Result<(), Error> {
+        let (config, _) = load(&env)?;
+        config.admin.require_auth();
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Blacklist(token.clone()));
+        env.events().publish((symbol_short!("blk_rm"), token), ());
+        Ok(())
+    }
+
+    pub fn is_blacklisted(env: Env, token: Address) -> bool {
+        is_token_blacklisted(&env, &token)
+    }
+
+    // -------- Fee compounding (issue #1569) --------
+
+    /// Swap fees accrued since the last `compound`.
+    pub fn accrued_fees(env: Env) -> Result<AccruedFees, Error> {
+        load(&env)?;
+        Ok(get_accrued_fees(&env))
+    }
+
+    /// Permissionless: reinvest accrued swap fees into the reserves without
+    /// minting shares, so every LP share is redeemable for more tokens.
+    /// Returns the `(a, b)` amounts compounded.
+    pub fn compound(env: Env) -> Result<(i128, i128), Error> {
+        let (config, mut reserves) = load(&env)?;
+        ensure_pool_tokens_allowed(&env, &config)?;
+        let fees = get_accrued_fees(&env);
+        if fees.a == 0 && fees.b == 0 {
+            return Ok((0, 0));
+        }
+        if reserves.total_shares <= 0 {
+            return Err(Error::InsufficientLiquidity);
+        }
+        reserves.a = reserves.a.checked_add(fees.a).ok_or(Error::Overflow)?;
+        reserves.b = reserves.b.checked_add(fees.b).ok_or(Error::Overflow)?;
+        let storage = env.storage().instance();
+        storage.set(&DataKey::Reserves, &reserves);
+        storage.set(&DataKey::AccruedFees, &AccruedFees { a: 0, b: 0 });
+        update_twap(&env, &reserves);
+        env.events()
+            .publish((symbol_short!("compound"),), (fees.a, fees.b));
+        Ok((fees.a, fees.b))
+    }
+
+    // -------- Limit orders (issue #1570) --------
+
+    /// Escrow `amount` of `token_in` and rest an order that fills once the pool
+    /// pays at least `target_price` `token_out` per `token_in` (scaled by
+    /// `PRICE_SCALE`). Returns the order id.
+    pub fn place_limit_order(
+        env: Env,
+        owner: Address,
+        token_in: Address,
+        token_out: Address,
+        amount: i128,
+        target_price: i128,
+    ) -> Result<u64, Error> {
+        owner.require_auth();
+        let (config, _) = load(&env)?;
+        let a_in = token_in == config.token_a;
+        if !a_in && token_in != config.token_b {
+            return Err(Error::UnknownToken);
+        }
+        let expected_out = if a_in { &config.token_b } else { &config.token_a };
+        if token_out != *expected_out {
+            return Err(Error::UnknownToken);
+        }
+        if amount <= 0 || target_price <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        ensure_pool_tokens_allowed(&env, &config)?;
+        pull(&env, &token_in, &owner, amount);
+        let escrowed = order_escrow(&env, &token_in)
+            .checked_add(amount)
+            .ok_or(Error::Overflow)?;
+        set_order_escrow(&env, &token_in, escrowed);
+
+        let instance = env.storage().instance();
+        let id: u64 = instance.get(&DataKey::NextOrderId).unwrap_or(1);
+        instance.set(&DataKey::NextOrderId, &(id + 1));
+        let order = LimitOrder {
+            id,
+            owner: owner.clone(),
+            token_in,
+            token_out,
+            amount_in: amount,
+            target_price,
+        };
+        let key = DataKey::LimitOrder(id);
+        let persistent = env.storage().persistent();
+        persistent.set(&key, &order);
+        persistent.extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        env.events()
+            .publish((symbol_short!("lo_place"), owner, id), (amount, target_price));
+        Ok(id)
+    }
+
+    /// Keeper: fill a resting order against the pool once its price condition
+    /// holds. Output goes to the order owner. Returns the output amount.
+    pub fn execute_limit_order(env: Env, keeper: Address, order_id: u64) -> Result<i128, Error> {
+        keeper.require_auth();
+        let (config, mut reserves) = load(&env)?;
+        let key = DataKey::LimitOrder(order_id);
+        let order: LimitOrder = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::OrderNotFound)?;
+        ensure_pool_tokens_allowed(&env, &config)?;
+        let a_in = order.token_in == config.token_a;
+        let out = pool_out(&config, &reserves, a_in, order.amount_in)?;
+        let received = out.checked_mul(PRICE_SCALE).ok_or(Error::Overflow)?;
+        let required = order
+            .amount_in
+            .checked_mul(order.target_price)
+            .ok_or(Error::Overflow)?;
+        if out <= 0 || received < required {
+            return Err(Error::PriceNotReached);
+        }
+        // The input is already held by the contract; release it from escrow.
+        let escrowed = order_escrow(&env, &order.token_in) - order.amount_in;
+        set_order_escrow(&env, &order.token_in, escrowed);
+        env.storage().persistent().remove(&key);
+        settle_swap(&env, &config, &mut reserves, a_in, order.amount_in, out)?;
+        push(&env, &order.token_out, &order.owner, out);
+        update_twap(&env, &reserves);
+        env.events()
+            .publish((symbol_short!("lo_exec"), order.owner, order_id), (keeper, out));
+        Ok(out)
+    }
+
+    /// Owner: cancel a resting order and refund the escrowed input.
+    pub fn cancel_limit_order(env: Env, owner: Address, order_id: u64) -> Result<i128, Error> {
+        owner.require_auth();
+        load(&env)?;
+        let key = DataKey::LimitOrder(order_id);
+        let order: LimitOrder = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::OrderNotFound)?;
+        if order.owner != owner {
+            return Err(Error::NotOrderOwner);
+        }
+        let escrowed = order_escrow(&env, &order.token_in) - order.amount_in;
+        set_order_escrow(&env, &order.token_in, escrowed);
+        env.storage().persistent().remove(&key);
+        push(&env, &order.token_in, &owner, order.amount_in);
+        env.events()
+            .publish((symbol_short!("lo_cancel"), owner, order_id), order.amount_in);
+        Ok(order.amount_in)
+    }
+
+    pub fn get_limit_order(env: Env, order_id: u64) -> Option<LimitOrder> {
+        env.storage().persistent().get(&DataKey::LimitOrder(order_id))
     }
 
     /// Admin: send out tokens that are not part of the pool's reserves.
@@ -1548,5 +1975,183 @@ mod test {
         // TWAP over the last 100s should reflect the first observed price over that window.
         let twap = client.get_twap(&100);
         assert_eq!(twap, price_after_first);
+    }
+
+    // -------- issue #1567: state migration --------
+
+    #[test]
+    fn migrate_rewrites_legacy_config_and_runs_once() {
+        let (env, admin, client, ta, tb, _user) = setup();
+        let pool = client.address.clone();
+        // Fresh pools are already at the current schema.
+        assert_eq!(client.storage_version(), STORAGE_VERSION);
+        assert_eq!(client.try_migrate(), Err(Ok(Error::AlreadyMigrated)));
+
+        // Simulate a v1 deployment: legacy config layout, no version, no
+        // fee bucket and no flash-loan fee key.
+        env.as_contract(&pool, || {
+            let storage = env.storage().instance();
+            storage.remove(&DataKey::Config);
+            storage.remove(&DataKey::StorageVersion);
+            storage.remove(&DataKey::AccruedFees);
+            storage.remove(&DataKey::FlashLoanFeeBps);
+            storage.set(
+                &DataKey::LegacyConfig,
+                &LegacyConfigV1 {
+                    admin: admin.clone(),
+                    token_a: ta.address.clone(),
+                    token_b: tb.address.clone(),
+                    fee_bps: 30,
+                    tolerance_bps: 250,
+                },
+            );
+        });
+        assert_eq!(client.storage_version(), 1);
+
+        assert_eq!(client.migrate(), STORAGE_VERSION);
+        assert_eq!(env.auths()[0].0, admin);
+
+        // Post-migration data integrity.
+        assert_eq!(client.storage_version(), STORAGE_VERSION);
+        assert_eq!(client.fee_bps(), 30);
+        assert_eq!(client.pool_type(), PoolType::ConstantProduct);
+        assert_eq!(client.amp(), 0);
+        assert_eq!(client.flash_loan_fee_bps(), 9);
+        assert_eq!(client.accrued_fees(), AccruedFees { a: 0, b: 0 });
+        let r = client.reserves();
+        assert_eq!((r.a, r.b, r.total_shares), (10_000, 10_000, 10_000));
+        env.as_contract(&pool, || {
+            let storage = env.storage().instance();
+            assert!(!storage.has(&DataKey::LegacyConfig));
+            let config: Config = storage.get(&DataKey::Config).unwrap();
+            assert_eq!(config.tolerance_bps, 250);
+            assert_eq!(config.token_a, ta.address);
+        });
+
+        // Version tracking prevents a re-run.
+        assert_eq!(client.try_migrate(), Err(Ok(Error::AlreadyMigrated)));
+    }
+
+    // -------- issue #1568: token blacklist --------
+
+    #[test]
+    fn blacklisted_token_is_rejected_until_removed() {
+        let (env, _admin, client, ta, _tb, user) = setup();
+        let trader = Address::generate(&env);
+        token::StellarAssetClient::new(&env, &ta.address).mint(&trader, &2_000);
+
+        client.add_to_blacklist(&ta.address);
+        assert!(client.is_blacklisted(&ta.address));
+        assert_eq!(
+            client.try_swap(&trader, &ta.address, &1_000, &1),
+            Err(Ok(Error::TokenBlacklisted))
+        );
+        assert_eq!(
+            client.try_add_liquidity(&user, &100, &100),
+            Err(Ok(Error::TokenBlacklisted))
+        );
+        assert_eq!(
+            client.try_flash_loan(&trader, &ta.address, &100, &trader),
+            Err(Ok(Error::TokenBlacklisted))
+        );
+        assert_eq!(
+            client.try_place_limit_order(&trader, &ta.address, &_tb.address, &100, &1),
+            Err(Ok(Error::TokenBlacklisted))
+        );
+        // LPs can always exit.
+        assert!(client.try_remove_liquidity(&user, &1).is_ok());
+
+        client.remove_from_blacklist(&ta.address);
+        assert!(!client.is_blacklisted(&ta.address));
+        assert!(client.swap(&trader, &ta.address, &1_000, &1) > 0);
+    }
+
+    // -------- issue #1569: fee compounding --------
+
+    #[test]
+    fn compound_reinvests_fees_and_raises_lp_value() {
+        let (env, _admin, client, ta, _tb, user) = setup();
+        let trader = Address::generate(&env);
+        token::StellarAssetClient::new(&env, &ta.address).mint(&trader, &10_000);
+        client.swap(&trader, &ta.address, &10_000, &1);
+
+        // 30 bps of 10_000 is held aside, not in the reserves.
+        assert_eq!(client.accrued_fees(), AccruedFees { a: 30, b: 0 });
+        let before = client.reserves();
+        assert_eq!(before.a, 10_000 + 9_970);
+        let value_before = before.a * PRECISION / before.total_shares;
+
+        // Permissionless: any caller can compound.
+        assert_eq!(client.compound(), (30, 0));
+        let after = client.reserves();
+        assert_eq!(after.a, before.a + 30);
+        assert_eq!(after.b, before.b);
+        assert_eq!(after.total_shares, before.total_shares);
+        assert!(after.a * PRECISION / after.total_shares > value_before);
+        assert_eq!(client.accrued_fees(), AccruedFees { a: 0, b: 0 });
+        assert_eq!(client.compound(), (0, 0));
+
+        // The LP redeems the compounded fees.
+        let (out_a, _) = client.remove_liquidity(&user, &10_000);
+        assert_eq!(out_a, 20_000);
+    }
+
+    // -------- issue #1570: limit orders --------
+
+    #[test]
+    fn limit_order_executes_only_at_target_price() {
+        let (env, _admin, client, ta, tb, _user) = setup();
+        let owner = Address::generate(&env);
+        let keeper = Address::generate(&env);
+        token::StellarAssetClient::new(&env, &ta.address).mint(&owner, &1_000);
+
+        // Ask for at least 1.5 B per A; spot is ~1.0.
+        let target = PRICE_SCALE * 3 / 2;
+        let id = client.place_limit_order(&owner, &ta.address, &tb.address, &1_000, &target);
+        assert_eq!(ta.balance(&owner), 0);
+        let order = client.get_limit_order(&id).unwrap();
+        assert_eq!(order.amount_in, 1_000);
+        // Escrow is not surplus.
+        assert_eq!(client.skim(&keeper), (0, 0));
+
+        assert_eq!(
+            client.try_execute_limit_order(&keeper, &id),
+            Err(Ok(Error::PriceNotReached))
+        );
+
+        // A large B-for-A swap pushes the price of A up.
+        let whale = Address::generate(&env);
+        token::StellarAssetClient::new(&env, &tb.address).mint(&whale, &10_000);
+        client.swap(&whale, &tb.address, &10_000, &1);
+
+        let out = client.execute_limit_order(&keeper, &id);
+        assert!(out * PRICE_SCALE >= 1_000 * target);
+        assert_eq!(tb.balance(&owner), out);
+        assert!(client.get_limit_order(&id).is_none());
+        assert_eq!(
+            client.try_execute_limit_order(&keeper, &id),
+            Err(Ok(Error::OrderNotFound))
+        );
+    }
+
+    #[test]
+    fn limit_order_cancel_refunds_owner_only() {
+        let (env, _admin, client, ta, tb, _user) = setup();
+        let owner = Address::generate(&env);
+        let other = Address::generate(&env);
+        token::StellarAssetClient::new(&env, &ta.address).mint(&owner, &500);
+        let id = client.place_limit_order(&owner, &ta.address, &tb.address, &500, &PRICE_SCALE);
+
+        assert_eq!(
+            client.try_cancel_limit_order(&other, &id),
+            Err(Ok(Error::NotOrderOwner))
+        );
+        assert_eq!(client.cancel_limit_order(&owner, &id), 500);
+        assert_eq!(ta.balance(&owner), 500);
+        assert!(client.get_limit_order(&id).is_none());
+        assert_eq!(
+            client.try_cancel_limit_order(&owner, &id),
+            Err(Ok(Error::OrderNotFound))
+        );
     }
 }
