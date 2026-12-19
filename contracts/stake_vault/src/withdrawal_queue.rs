@@ -1,6 +1,24 @@
-use soroban_sdk::{contracttype, token, Address, Env, Vec};
+use soroban_sdk::{contracterror, contracttype, token, Address, Env, Vec};
 
 use crate::storage::{get_admin, get_token, DataKey};
+
+/// Structured error codes for the stake vault withdrawal queue.
+///
+/// Each variant maps to a stable on-chain error code:
+/// - `Unauthorized` (1): caller is not authorized to perform the action.
+/// - `InvalidAmount` (2): amount or share count is not positive.
+/// - `InsufficientBalance` (3): vault lacks assets to settle a request.
+#[contracterror]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum ContractError {
+    /// Caller failed authorization checks.
+    Unauthorized = 1,
+    /// Amount or share count must be greater than zero.
+    InvalidAmount = 2,
+    /// Vault does not hold enough assets to settle the request.
+    InsufficientBalance = 3,
+}
 
 /// A single queued withdrawal request.
 #[contracttype]
@@ -13,7 +31,17 @@ pub struct WithdrawalRequest {
 }
 
 /// Append a withdrawal request to the queue for `owner`.
-pub fn enqueue(env: &Env, owner: Address, shares: i128, assets: i128, unlock_ledger: u32) {
+pub fn enqueue(
+    env: &Env,
+    owner: Address,
+    shares: i128,
+    assets: i128,
+    unlock_ledger: u32,
+) -> Result<(), ContractError> {
+    if shares <= 0 || assets <= 0 {
+        return Err(ContractError::InvalidAmount);
+    }
+
     let mut queue: Vec<WithdrawalRequest> = env
         .storage()
         .persistent()
@@ -30,6 +58,8 @@ pub fn enqueue(env: &Env, owner: Address, shares: i128, assets: i128, unlock_led
     env.storage()
         .persistent()
         .set(&DataKey::WithdrawalQueue, &queue);
+
+    Ok(())
 }
 
 /// Return the full withdrawal queue.
@@ -45,7 +75,7 @@ pub fn get_queue(env: &Env) -> Vec<WithdrawalRequest> {
 /// Only the admin may invoke processing. Each matured request is settled via
 /// the Soroban token interface (`token::Client::transfer`), which enforces the
 /// vault's authorization for the outgoing transfer.
-pub fn process_queue(env: &Env) -> Vec<WithdrawalRequest> {
+pub fn process_queue(env: &Env) -> Result<Vec<WithdrawalRequest>, ContractError> {
     let admin = get_admin(env);
     admin.require_auth();
 
@@ -74,14 +104,18 @@ pub fn process_queue(env: &Env) -> Vec<WithdrawalRequest> {
         .persistent()
         .set(&DataKey::WithdrawalQueue, &remaining);
 
-    processed
+    Ok(processed)
 }
 
 /// Deposit assets into the vault on behalf of `from` using `transfer_from`.
 ///
 /// The caller must authorize the transfer; the token client enforces the
 /// allowance and signature checks for the incoming transfer.
-pub fn deposit_assets(env: &Env, from: Address, amount: i128) {
+pub fn deposit_assets(env: &Env, from: Address, amount: i128) -> Result<(), ContractError> {
+    if amount <= 0 {
+        return Err(ContractError::InvalidAmount);
+    }
+
     from.require_auth();
 
     let token_address = get_token(env);
@@ -93,6 +127,8 @@ pub fn deposit_assets(env: &Env, from: Address, amount: i128) {
         &env.current_contract_address(),
         &amount,
     );
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -138,9 +174,9 @@ mod tests {
         let owner = Address::generate(&env);
 
         env.ledger().set_sequence_number(100);
-        enqueue(&env, owner.clone(), 10, 50, 90);
+        enqueue(&env, owner.clone(), 10, 50, 90).unwrap();
 
-        let processed = process_queue(&env);
+        let processed = process_queue(&env).unwrap();
         assert_eq!(processed.len(), 1);
         assert_eq!(get_queue(&env).len(), 0);
 
@@ -157,9 +193,9 @@ mod tests {
         let owner = Address::generate(&env);
 
         env.ledger().set_sequence_number(10);
-        enqueue(&env, owner, 10, 50, 90);
+        enqueue(&env, owner, 10, 50, 90).unwrap();
 
-        let processed = process_queue(&env);
+        let processed = process_queue(&env).unwrap();
         assert_eq!(processed.len(), 0);
         assert_eq!(get_queue(&env).len(), 1);
     }
@@ -171,6 +207,28 @@ mod tests {
         let (_admin, _token_id) = setup(&env);
         let from = Address::generate(&env);
 
-        deposit_assets(&env, from, 100);
+        deposit_assets(&env, from, 100).unwrap();
+    }
+
+    #[test]
+    fn test_enqueue_rejects_invalid_amount() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_admin, _token_id) = setup(&env);
+        let owner = Address::generate(&env);
+
+        let err = enqueue(&env, owner, 0, 50, 90).unwrap_err();
+        assert_eq!(err, ContractError::InvalidAmount);
+    }
+
+    #[test]
+    fn test_deposit_assets_rejects_invalid_amount() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_admin, _token_id) = setup(&env);
+        let from = Address::generate(&env);
+
+        let err = deposit_assets(&env, from, 0).unwrap_err();
+        assert_eq!(err, ContractError::InvalidAmount);
     }
 }

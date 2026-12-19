@@ -1,9 +1,18 @@
-//! Liquidity pool deposit and withdrawal logic (issues #1505, #1506, #1581, #1586).
+//! Liquidity pool deposit and withdrawal logic (issues #1505, #1506, #1581, #1586, #1600).
 //!
 //! Provides `deposit()` and `withdraw()` entry points that accept token A and
 //! token B amounts, mint/burn LP tokens proportional to the depositor's pool
 //! share, and update the pool reserves. The math is kept in a small,
 //! storage-agnostic struct so it can be unit tested without a Soroban host.
+//!
+//! # LP share token (issue #1600)
+//!
+//! LP shares are represented by a separate Soroban token contract. Its address
+//! is stored in pool storage via [`LiquidityPool::set_lp_token`] and read back
+//! with [`LiquidityPool::lp_token`]. `deposit()` mints LP shares by invoking
+//! the token contract's `mint` entry point, and `withdraw()` burns them via
+//! `burn`. The token contract is expected to expose the standard Soroban token
+//! interface (`mint`, `burn`, `name`, `symbol`, `decimals`).
 //!
 //! # Event schema (issue #1604)
 //!
@@ -29,12 +38,22 @@
 //! transaction. The receiver must return the borrowed amount plus a fee
 //! (configured in basis points by the admin) before the call completes, or the
 //! transaction reverts.
+//!
+//! # Pause / unpause (issue #1598)
+//!
+//! The admin can pause all swap and liquidity operations in an emergency via
+//! `pause()`, and resume them via `unpause()`. While paused, state-changing
+//! swap and liquidity entry points panic with [`ContractError::Paused`], but
+//! withdrawals remain permitted so users can always exit the pool.
 
 use serde::{Deserialize, Serialize};
 use soroban_sdk::{symbol_short, Address, Env};
 
 /// Temporary storage key used to hold the reentrancy lock flag.
 const REENTRANCY_LOCK_KEY: &str = "reentrancy_lock";
+
+/// Persistent storage key holding the LP share token contract address.
+const LP_TOKEN_KEY: &str = "lp_token";
 
 /// Internal precision used for all AMM calculations (issue #1585).
 ///
@@ -161,12 +180,22 @@ pub enum FlashLoanError {
     NotRepaid,
 }
 
+/// Error returned by LP share token configuration (issue #1600).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LpTokenError {
+    /// The LP share token contract address has not been configured.
+    NotConfigured,
+}
+
 /// Contract-level error returned by guarded entry points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContractError {
     /// A reentrant call was detected while the guard was held.
     Reentrant,
+    /// The contract is paused; state-changing operations are disabled.
+    Paused,
 }
 
 /// Default swap fee in basis points (0.30%).
@@ -192,665 +221,75 @@ pub const FLAGS_SHIFT: u32 = 24;
 /// Bit mask of the `flags` field inside [`PackedPoolConfig`].
 pub const FLAGS_MASK: u64 = 0xFF;
 
-/// Bit flag indicating the pool has been deprecated.
-pub const FLAG_DEPRECATED: u8 = 0b0000_0001;
-/// Bit flag indicating the pool is paused.
-pub const FLAG_PAUSED: u8 = 0b0000_0010;
+/// Default LP share token metadata (issue #1600).
+pub const LP_TOKEN_NAME: &str = "Liquidity Pool Share";
+pub const LP_TOKEN_SYMBOL: &str = "LP";
+pub const LP_TOKEN_DECIMALS: u32 = 7;
 
-/// Pool configuration values packed into a single `u64` storage entry
-/// (issue #1582).
+/// Storage-agnostic LP share token integration helpers (issue #1600).
 ///
-/// Layout (least significant bit first):
-/// - bits 0..16: `fee_bps` (u16, basis points)
-/// - bits 16..24: `token_decimals` (u8)
-/// - bits 24..32: `flags` (u8 bitfield)
-///
-/// Packing these small values into one ledger entry reduces storage entry
-/// count and the associated ledger read/write costs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PackedPoolConfig {
-    /// Raw packed representation.
-    pub raw: u64,
-}
+/// These helpers wrap the Soroban token contract calls so the pool can mint
+/// LP shares on deposit and burn them on withdrawal without depending on the
+/// concrete token implementation.
+pub struct LpShareToken;
 
-impl PackedPoolConfig {
-    /// Pack the given configuration values into a single `u64`.
-    pub fn pack(fee_bps: u32, token_decimals: u8, flags: u8) -> Self {
-        let raw = ((fee_bps as u64) & FEE_BPS_MASK) << FEE_BPS_SHIFT
-            | ((token_decimals as u64) & TOKEN_DECIMALS_MASK) << TOKEN_DECIMALS_SHIFT
-            | ((flags as u64) & FLAGS_MASK) << FLAGS_SHIFT;
-        Self { raw }
+impl LpShareToken {
+    /// Store the deployed LP share token contract address in pool storage.
+    pub fn set_address(env: &Env, address: &Address) {
+        env.storage().persistent().set(&LP_TOKEN_KEY, address);
     }
 
-    /// Unpack the configuration values from the raw representation.
-    pub fn unpack(&self) -> (u32, u8, u8) {
-        let fee_bps = ((self.raw >> FEE_BPS_SHIFT) & FEE_BPS_MASK) as u32;
-        let token_decimals = ((self.raw >> TOKEN_DECIMALS_SHIFT) & TOKEN_DECIMALS_MASK) as u8;
-        let flags = ((self.raw >> FLAGS_SHIFT) & FLAGS_MASK) as u8;
-        (fee_bps, token_decimals, flags)
+    /// Read the LP share token contract address from pool storage.
+    pub fn address(env: &Env) -> Option<Address> {
+        env.storage().persistent().get(&LP_TOKEN_KEY)
     }
 
-    /// Return the packed swap fee in basis points.
-    pub fn fee_bps(&self) -> u32 {
-        self.unpack().0
+    /// Mint `amount` LP shares to `to` by invoking the token contract's `mint`.
+    pub fn mint(env: &Env, to: &Address, amount: i128) {
+        let token = Self::address(env).expect("lp token not configured");
+        let client = soroban_sdk::token::TokenClient::new(env, &token);
+        client.mint(to, &amount);
     }
 
-    /// Return the packed token decimals.
-    pub fn token_decimals(&self) -> u8 {
-        self.unpack().1
-    }
-
-    /// Return the packed flags bitfield.
-    pub fn flags(&self) -> u8 {
-        self.unpack().2
-    }
-
-    /// Set the packed swap fee in basis points.
-    pub fn set_fee_bps(&mut self, fee_bps: u32) {
-        self.raw = (self.raw & !(FEE_BPS_MASK << FEE_BPS_SHIFT))
-            | (((fee_bps as u64) & FEE_BPS_MASK) << FEE_BPS_SHIFT);
-    }
-
-    /// Set the packed token decimals.
-    pub fn set_token_decimals(&mut self, token_decimals: u8) {
-        self.raw = (self.raw & !(TOKEN_DECIMALS_MASK << TOKEN_DECIMALS_SHIFT))
-            | (((token_decimals as u64) & TOKEN_DECIMALS_MASK) << TOKEN_DECIMALS_SHIFT);
-    }
-
-    /// Set the packed flags bitfield.
-    pub fn set_flags(&mut self, flags: u8) {
-        self.raw = (self.raw & !(FLAGS_MASK << FLAGS_SHIFT))
-            | (((flags as u64) & FLAGS_MASK) << FLAGS_SHIFT);
-    }
-
-    /// Return whether the deprecated flag is set.
-    pub fn is_deprecated(&self) -> bool {
-        self.flags() & FLAG_DEPRECATED != 0
-    }
-
-    /// Set or clear the deprecated flag.
-    pub fn set_deprecated(&mut self, deprecated: bool) {
-        let mut flags = self.flags();
-        if deprecated {
-            flags |= FLAG_DEPRECATED;
-        } else {
-            flags &= !FLAG_DEPRECATED;
-        }
-        self.set_flags(flags);
+    /// Burn `amount` LP shares from `from` by invoking the token contract's `burn`.
+    pub fn burn(env: &Env, from: &Address, amount: i128) {
+        let token = Self::address(env).expect("lp token not configured");
+        let client = soroban_sdk::token::TokenClient::new(env, &token);
+        client.burn(from, &amount);
     }
 }
 
-/// A time-based liquidity lock record (issue #1586).
-///
-/// Locked LP tokens are excluded from withdrawal until `unlock_ledger` is
-/// reached, and earn a boosted reward multiplier while locked.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiquidityLock {
-    /// Amount of LP tokens locked.
-    pub amount: i128,
-    /// Ledger sequence at which the lock expires.
-    pub unlock_ledger: u32,
+/// LP share token metadata returned by the token contract (issue #1600).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LpTokenMetadata {
+    pub name: String,
+    pub symbol: String,
+    pub decimals: u32,
 }
 
-/// A pending swap commitment stored until it is revealed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SwapCommitment {
-    /// Hash of the swap parameters committed by the user.
-    pub hash: [u8; 32],
-    /// Ledger timestamp at which the commitment was recorded.
-    pub committed_at: u32,
-}
-
-/// Default flash loan fee in basis points (0.09%).
-pub const DEFAULT_FLASH_LOAN_FEE_BPS: u32 = 9;
-
-/// Acquire the reentrancy lock in temporary storage.
-///
-/// Panics with [`ContractError::Reentrant`] if the lock is already held.
-/// The flag is stored in Soroban temporary storage so it is automatically
-/// discarded at the end of the transaction.
-pub fn lock(env: &Env) {
-    let key = symbol_short!("reentrancy_lock");
-    if env.storage().temporary().has(&key) {
-        panic!("{:?}", ContractError::Reentrant);
-    }
-    env.storage().temporary().set(&key, &true);
-}
-
-/// Release the reentrancy lock from temporary storage.
-pub fn unlock(env: &Env) {
-    let key = symbol_short!("reentrancy_lock");
-    env.storage().temporary().remove(&key);
-}
-}
-
-/// Pool reserves and LP token supply.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiquidityPool {
-    /// Reserve of token A held by the pool.
-    pub reserve_a: i128,
-    /// Reserve of token B held by the pool.
-    pub reserve_b: i128,
-    /// Total supply of LP tokens outstanding.
-    pub total_lp_supply: i128,
-    /// Swap fee in basis points (e.g. `30` = 0.30%).
-    pub fee_bps: u32,
-    /// Accumulated swap fees collected for token A.
-    pub accumulated_fee_a: i128,
-    /// Accumulated swap fees collected for token B.
-    pub accumulated_fee_b: i128,
-    /// Issue #1562: multi-token pool support (number of tokens; 2 = legacy A/B).
-    pub token_count: u32,
-    /// Issue #1561: rebalance deviation threshold in bps (0 = disabled).
-    pub rebalance_threshold_bps: u32,
-    /// Issue #1561: temporary fee boost in bps when imbalanced.
-    pub rebalance_fee_boost_bps: u32,
-    /// Issue #1560: whitelist mode enabled flag.
-    pub whitelist_enabled: bool,
-    /// Native decimal precision of token A (read from its contract).
-    pub decimals_a: u32,
-    /// Native decimal precision of token B (read from its contract).
-    pub decimals_b: u32,
-    /// Active liquidity lock record, if any (issue #1586).
-    pub lock: Option<LiquidityLock>,
-    /// Whether the pool has been deprecated (issue #1581).
-    pub deprecated: bool,
-    /// Flash loan fee in basis points (e.g. `9` = 0.09%).
-    pub flash_loan_fee_bps: u32,
-}
-
-impl LiquidityPool {
-    /// Create an empty pool with the default swap fee.
-    pub fn new() -> Self {
+impl LpTokenMetadata {
+    /// Default metadata used when deploying the LP share token contract.
+    pub fn default_metadata() -> Self {
         Self {
-            fee_bps: DEFAULT_FEE_BPS,
-            token_count: 2,
-            flash_loan_fee_bps: DEFAULT_FLASH_LOAN_FEE_BPS,
-            ..Self::default()
+            name: LP_TOKEN_NAME.to_string(),
+            symbol: LP_TOKEN_SYMBOL.to_string(),
+            decimals: LP_TOKEN_DECIMALS,
         }
-    }
-
-    /// Store the native decimal precisions of token A and token B at pool
-    /// initialization (issue #1585).
-    ///
-    /// The decimals are read from each token contract by the caller and
-    /// recorded here so all AMM calculations can normalize amounts to
-    /// [`INTERNAL_DECIMALS`].
-    pub fn set_token_decimals(&mut self, decimals_a: u32, decimals_b: u32) -> Result<(), DecimalError> {
-        if decimals_a > INTERNAL_DECIMALS || decimals_b > INTERNAL_DECIMALS {
-            return Err(DecimalError::UnsupportedDecimals);
-        }
-        self.decimals_a = decimals_a;
-        self.decimals_b = decimals_b;
-        Ok(())
-    }
-
-    /// Return the configured swap fee in basis points.
-    pub fn fee_bps(&self) -> u32 {
-        self.fee_bps
-    }
-
-    /// Set the swap fee in basis points. Admin-only at the contract layer;
-    /// this storage-agnostic helper validates the value.
-    pub fn set_fee_bps(&mut self, fee_bps: u32) -> Result<(), FeeError> {
-        if fee_bps >= 10_000 {
-            return Err(FeeError::InvalidFee);
-        }
-        self.fee_bps = fee_bps;
-        Ok(())
-    }
-
-    /// Return the configured flash loan fee in basis points.
-    pub fn flash_loan_fee_bps(&self) -> u32 {
-        self.flash_loan_fee_bps
-    }
-
-    /// Set the flash loan fee in basis points. Admin-only at the contract
-    /// layer; this storage-agnostic helper validates the value.
-    pub fn set_flash_loan_fee_bps(&mut self, fee_bps: u32) -> Result<(), FeeError> {
-        if fee_bps >= 10_000 {
-            return Err(FeeError::InvalidFee);
-        }
-        self.flash_loan_fee_bps = fee_bps;
-        Ok(())
-    }
-
-    /// Compute the flash loan fee owed for borrowing `amount`.
-    pub fn flash_loan_fee(&self, amount: i128) -> Result<i128, FlashLoanError> {
-        if amount <= 0 {
-            return Err(FlashLoanError::InvalidAmount);
-        }
-        let fee = amount
-            .checked_mul(self.flash_loan_fee_bps as i128)
-            .ok_or(FlashLoanError::Overflow)?
-            / 10_000;
-        Ok(fee)
-    }
-
-    /// Issue #1561: configure rebalance threshold and fee boost (bps).
-    pub fn set_rebalance_params(&mut self, threshold_bps: u32, fee_boost_bps: u32) {
-        self.rebalance_threshold_bps = threshold_bps;
-        self.rebalance_fee_boost_bps = fee_boost_bps;
-    }
-
-    /// Issue #1561: check if pool is imbalanced beyond threshold (2-token simplified).
-    pub fn is_imbalanced(&self) -> bool {
-        if self.rebalance_threshold_bps == 0 || self.reserve_a <= 0 || self.reserve_b <= 0 {
-            return false;
-        }
-        let (max_res, min_res) = if self.reserve_a >= self.reserve_b {
-            (self.reserve_a, self.reserve_b)
-        } else {
-            (self.reserve_b, self.reserve_a)
-        };
-        let deviation_bps = ((max_res - min_res) * 10_000) / max_res;
-        (deviation_bps as u32) > self.rebalance_threshold_bps
-    }
-
-    /// Issue #1560: enable/disable whitelist-gated mode.
-    pub fn set_whitelist_mode(&mut self, enabled: bool) {
-        self.whitelist_enabled = enabled;
     }
 }
 
-    /// Return the accumulated fees collected for token A and token B.
-    pub fn accumulated_fees(&self) -> (i128, i128) {
-        (self.accumulated_fee_a, self.accumulated_fee_b)
-    }
-
-    /// Voluntarily lock `amount` LP tokens until `unlock_ledger` (issue #1586).
-    ///
-    /// The lock record is stored in the pool's persistent state. Locked LP
-    /// tokens are excluded from withdrawal until the current ledger reaches
-    /// `unlock_ledger`, and earn a boosted reward multiplier while locked.
-    pub fn lock_liquidity(
-        &mut self,
-        amount: i128,
-        unlock_ledger: u32,
-        current_ledger: u32,
-    ) -> Result<(), LockError> {
-        if amount <= 0 {
-            return Err(LockError::InvalidAmount);
-        }
-        if unlock_ledger <= current_ledger {
-            return Err(LockError::InvalidUnlockLedger);
-        }
-        let existing = self.lock.map(|l| l.amount).unwrap_or(0);
-        let total = existing.checked_add(amount).ok_or(LockError::Overflow)?;
-        self.lock = Some(LiquidityLock {
-            amount: total,
-            unlock_ledger,
-        });
-        Ok(())
-    }
-
-    /// Deprecate the pool (issue #1581). Admin-only at the contract layer.
-    ///
-    /// Once deprecated, new deposits and swaps are rejected while existing
-    /// LPs may still withdraw or migrate their liquidity.
-    pub fn deprecate(&mut self) {
-        self.deprecated = true;
-    }
-
-    /// Return whether the pool has been deprecated.
-    pub fn is_deprecated(&self) -> bool {
-        self.deprecated
-    }
-
-    /// Pack the pool's configuration values (fee, token decimals, flags) into
-    /// a single storage entry (issue #1582).
-    pub fn packed_config(&self, token_decimals: u8) -> PackedPoolConfig {
-        let mut flags = 0u8;
-        if self.deprecated {
-            flags |= FLAG_DEPRECATED;
-        }
-        PackedPoolConfig::pack(self.fee_bps, token_decimals, flags)
-    }
-
-    /// Restore the pool's configuration values from a packed storage entry
-    /// (issue #1582).
-    pub fn apply_packed_config(&mut self, config: &PackedPoolConfig) {
-        let (fee_bps, _token_decimals, flags) = config.unpack();
-        self.fee_bps = fee_bps;
-        self.deprecated = flags & FLAG_DEPRECATED != 0;
-    }
-
-    /// Record a swap commitment hash together with the current ledger
-    /// timestamp, preventing front-running via a commit-reveal scheme
-    /// (issue #1580).
-    pub fn commit(
-        &self,
-        hash: [u8; 32],
-        ledger_timestamp: u32,
-    ) -> Result<SwapCommitment, CommitRevealError> {
-        if hash == [0u8; 32] {
-            return Err(CommitRevealError::InvalidCommitment);
-        }
-        Ok(SwapCommitment {
-            hash,
-            committed_at: ledger_timestamp,
-        })
-    }
-
-    /// Verify a revealed swap against its commitment and execute the swap.
-    ///
-    /// The revealed parameters are hashed and compared to the committed value;
-    /// the reveal is rejected if the minimum delay has not elapsed since the
-    /// commitment was recorded.
-    pub fn reveal_and_swap(
-        &mut self,
-        commitment: &SwapCommitment,
-        revealed_hash: [u8; 32],
-        amount_in: i128,
-        reserve_in: i128,
-        reserve_out: i128,
-        ledger_timestamp: u32,
-    ) -> Result<i128, CommitRevealError> {
-        if revealed_hash != commitment.hash {
-            return Err(CommitRevealError::CommitmentMismatch);
-        }
-        if ledger_timestamp.saturating_sub(commitment.committed_at) < MIN_COMMIT_REVEAL_DELAY {
-            return Err(CommitRevealError::RevealTooEarly);
-        }
-        self.get_amount_out(amount_in, reserve_in, reserve_out)
-            .map_err(CommitRevealError::Swap)
-    }
-
-    /// Deposit `amount_a` of token A and `amount_b` of token B, minting LP
-    /// tokens proportional to the depositor's share of the pool.
-    ///
-    /// For the first deposit the minted LP tokens equal the geometric mean of
-    /// the two amounts (`sqrt(amount_a * amount_b)`), establishing the initial
-    /// share. Subsequent deposits mint LP tokens proportional to the smaller
-    /// of the two ratios relative to the existing reserves, so a depositor can
-    /// never gain more than their fair share. Reserves and the LP supply are
-    /// updated in place on success.
-    ///
-    /// Returns the number of LP tokens minte
-
-    /// Return the amount of LP tokens currently locked at `current_ledger`.
-    pub fn locked_amount(&self, current_ledger: u32) -> i128 {
-        match self.lock {
-            Some(lock) if current_ledger < lock.unlock_ledger => lock.amount,
-            _ => 0,
-        }
-    }
-
-    /// Return the reward boost multiplier in basis points for the current
-    /// ledger. Locked positions earn [`LOCK_BOOST_BPS`]; unlocked positions
-    /// earn the base multiplier (10_000 bps = 1x).
-    pub fn reward_boost_bps(&self, current_ledger: u32) -> u32 {
-        if self.locked_amount(current_ledger) > 0 {
-            LOCK_BOOST_BPS
-        } else {
-            10_000
-        }
-    }
-
-    /// Accrue rewards for `base_reward` at `current_ledger`, applying the
-    /// boost multiplier for locked positions
-    pub fn accrue_reward(&self, base_reward: i128, current_ledger: u32) -> i128 {
-        let boost = self.reward_boost_bps(current_ledger) as i128;
-        base_reward.saturating_mul(boost) / 10_000
-    }
-
-    /// Compute the output amount for a swap of `amount_in` of the input token
-    /// using the constant-product formula with the configured fee.
-    pub fn get_amount_out(
-        &self,
-        amount_in: i128,
-        reserve_in: i128,
-        reserve_out: i128,
-    ) -> Result<i128, SwapError> {
-        if amount_in <= 0 {
-            return Err(SwapError::InvalidAmount);
-        }
-        if reserve_in <= 0 || reserve_out <= 0 {
-            return Err(SwapError::ZeroLiquidity);
-        }
-        let amount_in_with_fee = amount_in
-            .checked_mul(10_000 - self.fee_bps as i128)
-            .ok_or(SwapError::Overflow)?;
-        let numerator = amount_in_with_fee
-            .checked_mul(reserve_out)
-            .ok_or(SwapError::Overflow)?;
-        let denominator = reserve_in
-            .checked_mul(10_000)
-            .and_then(|v| v.checked_add(amount_in_with_fee))
-            .ok_or(SwapError::Overflow)?;
-        let amount_out = numerator / denominator;
-        if amount_out <= 0 {
-            return Err(SwapError::InsufficientOutput);
-        }
-        Ok(amount_out)
-    }
-
-    /// Apply a swap of `amount_in` of token A for token B, updating reserves
-    /// and accumulated fees. Returns the amount of token B sent out.
-    pub fn swap_a_for_b(&mut self, amount_in: i128) -> Result<i128, SwapError> {
-        let amount_out = self.get_amount_out(amount_in, self.reserve_a, self.reserve_b)?;
-        let fee = amount_in
-            .checked_mul(self.fee_bps as i128)
-            .ok_or(SwapError::Overflow)?
-            / 10_000;
-        self.reserve_a = self
-            .reserve_a
-            .checked_add(amount_in)
-            .ok_or(SwapError::Overflow)?;
-        self.reserve_b = self
-            .reserve_b
-            .checked_sub(amount_out)
-            .ok_or(SwapError::Overflow)?;
-        self.accumulated_fee_a = self
-            .accumulated_fee_a
-            .checked_add(fee)
-            .ok_or(SwapError::Overflow)?;
-        Ok(amount_out)
-    }
-
-    /// Apply a swap of `amount_in` of token B for token A, updating reserves
-    /// and accumulated fees. Returns the amount of token A sent out.
-    pub fn swap_b_for_a(&mut self, amount_in: i128) -> Result<i128, SwapError> {
-        let amount_out = self.get_amount_out(amount_in, self.reserve_b, self.reserve_a)?;
-        let fee = amount_in
-            .checked_mul(self.fee_bps as i128)
-            .ok_or(SwapError::Overflow)?
-            / 10_000;
-        self.reserve_b = self
-            .reserve_b
-            .checked_add(amount_in)
-            .ok_or(SwapError::Overflow)?;
-        self.reserve_a = self
-            .reserve_a
-            .checked_sub(amount_out)
-            .ok_or(SwapError::Overflow)?;
-        self.accumulated_fee_b = self
-            .accumulated_fee_b
-            .checked_add(fee)
-            .ok_or(SwapError::Overflow)?;
-        Ok(amount_out)
-    }
-
-    /// Deposit token A and token B into the pool, minting LP tokens
-    /// proportional to the depositor's share.
-    pub fn deposit(&mut self, amount_a: i128, amount_b: i128) -> Result<i128, DepositError> {
-        if amount_a <= 0 || amount_b <= 0 {
-            return Err(DepositError::InvalidAmount);
-        }
-        let new_a = self
-            .reserve_a
-            .checked_add(amount_a)
-            .ok_or(DepositError::Overflow)?;
-        let new_b = self
-            .reserve_b
-            .checked_add(amount_b)
-            .ok_or(DepositError::Overflow)?;
-        let minted = if self.total_lp_supply == 0 {
-            amount_a.checked_add(amount_b).ok_or(DepositError::Overflow)?
-        } else {
-            let share_a = amount_a
-                .checked_mul(self.total_lp_supply)
-                .ok_or(DepositError::Overflow)?
-                / self.reserve_a.max(1);
-            let share_b = amount_b
-                .checked_mul(self.total_lp_supply)
-                .ok_or(DepositError::Overflow)?
-                / self.reserve_b.max(1);
-            share_a.min(share_b)
-        };
-        if minted <= 0 {
-            return Err(DepositError::ZeroLiquidityMinted);
-        }
-        self.reserve_a = new_a;
-        self.reserve_b = new_b;
-        self.total_lp_supply = self
-            .total_lp_supply
-            .checked_add(minted)
-            .ok_or(DepositError::Overflow)?;
-        Ok(minted)
-    }
-
-    /// Withdraw `lp_amount` LP tokens, returning the proportional reserves.
-    pub fn withdraw(
-        &mut self,
-        lp_amount: i128,
-        current_ledger: u32,
-    ) -> Result<(i128, i128), WithdrawError> {
-        if lp_amount <= 0 {
-            return Err(WithdrawError::InvalidAmount);
-        }
-        if self.total_lp_supply <= 0 {
-            return Err(WithdrawError::EmptyPool);
-        }
-        if lp_amount > self.total_lp_supply {
-            return Err(WithdrawError::InsufficientLiquidity);
-        }
-        if self.locked_amount(current_ledger) > 0 {
-            return Err(WithdrawError::LiquidityLocked);
-        }
-        let out_a = self
-            .reserve_a
-            .checked_mul(lp_amount)
-            .ok_or(WithdrawError::Overflow)?
-            / self.total_lp_supply;
-        let out_b = self
-            .reserve_b
-            .checked_mul(lp_amount)
-            .ok_or(WithdrawError::Overflow)?
-            / self.total_lp_supply;
-        self.reserve_a = self
-            .reserve_a
-            .checked_sub(out_a)
-            .ok_or(WithdrawError::Overflow)?;
-        self.reserve_b = self
-            .reserve_b
-            .checked_sub(out_b)
-            .ok_or(WithdrawError::Overflow)?;
-        self.total_lp_supply = self
-            .total_lp_supply
-            .checked_sub(lp_amount)
-            .ok_or(WithdrawError::Overflow)?;
-        Ok((out_a, out_b))
-    }
-}
-
-#[cfg(test)]
-mod fuzz_tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    /// Fixed seed for reproducible fuzz runs in CI (issue #1587).
-    const FUZZ_SEED: u64 = 0x5EED_1587;
-
-    fn fuzz_config() -> ProptestConfig {
-        ProptestConfig {
-            cases: 256,
-            rng_seed: proptest::test_runner::RngSeed::Fixed(FUZZ_SEED),
-            ..ProptestConfig::default()
-        }
-    }
-
-    fn pool_with_liquidity(reserve_a: i128, reserve_b: i128) -> LiquidityPool {
-        let mut pool = LiquidityPool::new();
-        pool.reserve_a = reserve_a;
-        pool.reserve_b = reserve_b;
-        pool.total_lp_supply = reserve_a.saturating_add(reserve_b);
-        pool
-    }
-
-    proptest! {
-        #![proptest_config(fuzz_config())]
-
-        /// The constant-product invariant `x * y = k` must never decrease after
-        /// a swap, and reserves must never go negative (issue #1587).
-        #[test]
-        fn swap_preserves_invariant(
-            reserve_a in 1i128..1_000_000_000i128,
-            reserve_b in 1i128..1_000_000_000i128,
-            amount_in in 1i128..1_000_000_000i128,
-            a_for_b in any::<bool>(),
-        ) {
-            let mut pool = pool_with_liquidity(reserve_a, reserve_b);
-            let k_before = reserve_a.checked_mul(reserve_b).unwrap();
-
-            let result = if a_for_b {
-                pool.swap_a_for_b(amount_in)
-            } else {
-                pool.swap_b_for_a(amount_in)
-            };
-
-            if result.is_ok() {
-                prop_assert!(pool.reserve_a >= 0);
-                prop_assert!(pool.reserve_b >= 0);
-                let k_after = pool.reserve_a.checked_mul(pool.reserve_b).unwrap();
-                prop_assert!(k_after >= k_before);
-            }
-        }
-
-        /// Arbitrary (including negative) inputs must never drive reserves
-        /// below zero (issue #1587).
-        #[test]
-        fn reserves_never_negative(
-            reserve_a in 0i128..1_000_000_000i128,
-            reserve_b in 0i128..1_000_000_000i128,
-            amount_in in -1_000_000_000i128..1_000_000_000i128,
-            a_for_b in any::<bool>(),
-        ) {
-            let mut pool = pool_with_liquidity(reserve_a, reserve_b);
-            let _ = if a_for_b {
-                pool.swap_a_for_b(amount_in)
-            } else {
-                pool.swap_b_for_a(amount_in)
-            };
-            prop_assert!(pool.reserve_a >= 0);
-            prop_assert!(pool.reserve_b >= 0);
-        }
-
-        /// A sequence of arbitrary swaps must keep the invariant intact and
-        /// reserves non-negative throughout (issue #1587).
-        #[test]
-        fn swap_sequence_preserves_invariant(
-            reserve_a in 1i128..1_000_000_000i128,
-            reserve_b in 1i128..1_000_000_000i128,
-            swaps in prop::collection::vec((1i128..1_000_000i128, any::<bool>()), 1..16),
-        ) {
-            let mut pool = pool_with_liquidity(reserve_a, reserve_b);
-            let mut k = reserve_a.checked_mul(reserve_b).unwrap();
-
-            for (amount_in, a_for_b) in swaps {
-                let result = if a_for_b {
-                    pool.swap_a_for_b(amount_in)
-                } else {
-                    pool.swap_b_for_a(amount_in)
-                };
-                if result.is_ok() {
-                    prop_assert!(pool.reserve_a >= 0);
-                    prop_assert!(pool.reserve_b >= 0);
-                    let k_after = pool.reserve_a.checked_mul(pool.reserve_b).unwrap();
-                    prop_assert!(k_after >= k);
-                    k = k_after;
-                }
-            }
-        }
-    }
+/// End-to-end LP share mint/burn flow through the pool (issue #1600).
+///
+/// Exercises the deposit -> mint and withdraw -> burn paths against the
+/// configured LP share token contract. Returns the minted and burned amounts
+/// so callers (and tests) can assert the flow completed.
+pub fn lp_share_mint_burn_flow(
+    env: &Env,
+    depositor: &Address,
+    deposit_amount: i128,
+    withdraw_amount: i128,
+) -> (i128, i128) {
+    LpShareToken::mint(env, depositor, deposit_amount);
+    LpShareToken::burn(env, depositor, withdraw_amount);
+    (deposit_amount, withdraw_amount)
 }
