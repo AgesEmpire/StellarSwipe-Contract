@@ -1,5 +1,6 @@
 use pair_pool::{
-    DataKey, Error, FeeTier, PairPool, PairPoolClient, Quote, FEE_TIERS, TTL_EXTEND_TO,
+    DataKey, Error, FeeTier, PairPool, PairPoolClient, Quote, BASE_SLIPPAGE_BPS, FEE_TIERS,
+    PRICE_SCALE, STATS_WINDOW_LEDGERS, TTL_EXTEND_TO,
 };
 use soroban_sdk::testutils::storage::{Instance as _, Persistent as _};
 use soroban_sdk::testutils::{Address as _, Ledger as _, MockAuth, MockAuthInvoke};
@@ -383,4 +384,147 @@ fn swap_exact_in_allows_only_allowlisted_router_contract() {
     assert!(out > 0);
     assert_eq!(TokenClient::new(&env, &b).balance(&router_id), out);
 }
+}
+
+// ── #1601: spot price view ─────────────────────────────────────────────────
+
+#[test]
+fn get_price_returns_both_directions_without_mutating_state() {
+    let (env, pool, user, a, b) = setup(30);
+    pool.add_liquidity(&user, &10_000, &20_000);
+    let before = pool.reserves();
+
+    assert_eq!(pool.get_price(&a, &b), (2 * PRICE_SCALE, PRICE_SCALE / 2));
+    assert_eq!(pool.get_price(&b, &a), (PRICE_SCALE / 2, 2 * PRICE_SCALE));
+    assert_eq!(pool.reserves(), before);
+
+    let other = Address::generate(&env);
+    assert_eq!(pool.try_get_price(&a, &other), Err(Ok(Error::PoolNotFound)));
+    assert_eq!(pool.try_get_price(&a, &a), Err(Ok(Error::PoolNotFound)));
+}
+
+#[test]
+fn get_price_tracks_reserves_after_swap() {
+    let (_env, pool, user, a, b) = setup(30);
+    pool.add_liquidity(&user, &100_000, &100_000);
+    pool.swap(&user, &a, &10_000, &0);
+    let r = pool.reserves();
+    let (a_in_b, b_in_a) = pool.get_price(&a, &b);
+    assert_eq!(a_in_b, r.b * PRICE_SCALE / r.a);
+    assert_eq!(b_in_a, r.a * PRICE_SCALE / r.b);
+    assert!(a_in_b < PRICE_SCALE);
+}
+
+#[test]
+fn get_price_on_empty_pool_errors() {
+    let (_env, pool, _user, a, b) = setup(30);
+    assert_eq!(pool.try_get_price(&a, &b), Err(Ok(Error::InsufficientLiquidity)));
+}
+
+// ── #1565: pool statistics ─────────────────────────────────────────────────
+
+#[test]
+fn stats_accumulate_per_token_and_window_resets() {
+    let (env, pool, user, a, b) = setup(30);
+    pool.add_liquidity(&user, &100_000, &100_000);
+    assert_eq!(pool.get_tvl(), 200_000);
+
+    pool.swap(&user, &a, &10_000, &0);
+    pool.swap(&user, &b, &5_000, &0);
+    let s = pool.get_pool_stats();
+    assert_eq!((s.volume_a, s.fees_a), (10_000, 30));
+    assert_eq!((s.volume_b, s.fees_b), (5_000, 15));
+    assert_eq!((s.total_volume_a, s.total_volume_b), (10_000, 5_000));
+
+    let r = pool.reserves();
+    assert_eq!(pool.get_tvl(), r.b + r.a * r.b / r.a);
+
+    env.ledger().with_mut(|l| l.sequence_number += STATS_WINDOW_LEDGERS);
+    let s = pool.get_pool_stats();
+    assert_eq!((s.volume_a, s.volume_b, s.fees_a, s.fees_b), (0, 0, 0, 0));
+    assert_eq!((s.total_fees_a, s.total_fees_b), (30, 15));
+
+    pool.swap(&user, &a, &1_000, &0);
+    let s = pool.get_pool_stats();
+    assert_eq!(s.volume_a, 1_000);
+    assert_eq!(s.total_volume_a, 11_000);
+    assert_eq!(s.window_start_ledger, env.ledger().sequence());
+}
+
+// ── #1564: adaptive slippage protection ────────────────────────────────────
+
+#[test]
+fn suggested_slippage_rises_with_volatility_and_is_enforced() {
+    let (_env, pool, user, a, b) = setup(30);
+    pool.add_liquidity(&user, &100_000, &100_000);
+    assert_eq!(pool.get_suggested_slippage(), BASE_SLIPPAGE_BPS);
+
+    // Calm market: tiny swaps barely move the price.
+    pool.swap(&user, &a, &10, &0);
+    pool.swap(&user, &b, &10, &0);
+    let calm = pool.get_suggested_slippage();
+
+    // Volatile market: large alternating swaps.
+    pool.swap(&user, &a, &20_000, &0);
+    pool.swap(&user, &b, &20_000, &0);
+    pool.swap(&user, &a, &20_000, &0);
+    let volatile = pool.get_suggested_slippage();
+    assert!(volatile > calm, "volatile {volatile} <= calm {calm}");
+
+    pool.set_slippage_protection(&true);
+    let tolerance = pool.get_suggested_slippage();
+    // A swap whose curve slippage exceeds the tolerance reverts.
+    assert_eq!(
+        pool.try_swap(&user, &b, &90_000, &0),
+        Err(Ok(Error::SlippageExceeded))
+    );
+    // A small swap inside the tolerance still executes.
+    assert!(pool.swap(&user, &b, &10, &0) > 0);
+    assert!(tolerance >= BASE_SLIPPAGE_BPS);
+}
+
+// ── #1566: partial fills ───────────────────────────────────────────────────
+
+#[test]
+fn partial_fill_stops_at_price_impact_threshold() {
+    let mut last_fill = 0;
+    for max_impact in [100u32, 500, 1_000] {
+        let (env, pool, user, a, _b) = setup(30);
+        pool.add_liquidity(&user, &100_000, &100_000);
+        let before = TokenClient::new(&env, &a).balance(&user);
+
+        let fill = pool.swap_with_partial_fill(&user, &a, &50_000, &0, &max_impact);
+        assert!(fill.amount_in > 0 && fill.amount_in < 50_000);
+        assert_eq!(fill.amount_in + fill.amount_refunded, 50_000);
+        assert_eq!(before - TokenClient::new(&env, &a).balance(&user), fill.amount_in);
+
+        // Constant product: curve impact = net / (reserve_in + net).
+        let net = fill.amount_in * (10_000 - 30) / 10_000;
+        let impact = net * 10_000 / (100_000 + net);
+        // Filled right up to (within rounding of) the threshold.
+        assert!(impact <= i128::from(max_impact));
+        assert!(impact + 1 >= i128::from(max_impact));
+
+        assert!(fill.amount_in > last_fill);
+        last_fill = fill.amount_in;
+    }
+}
+
+#[test]
+fn partial_fill_fills_fully_under_threshold_and_validates_inputs() {
+    let (_env, pool, user, a, _b) = setup(30);
+    pool.add_liquidity(&user, &100_000, &100_000);
+    let fill = pool.swap_with_partial_fill(&user, &a, &1_000, &0, &5_000);
+    assert_eq!(fill.amount_in, 1_000);
+    assert_eq!(fill.amount_refunded, 0);
+    assert!(fill.amount_out > 0);
+
+    assert_eq!(
+        pool.try_swap_with_partial_fill(&user, &a, &1_000, &0, &0),
+        Err(Ok(Error::InvalidAmount))
+    );
+    assert_eq!(
+        pool.try_swap_with_partial_fill(&user, &a, &50_000, &1_000_000, &100),
+        Err(Ok(Error::SlippageExceeded))
+    );
 }
