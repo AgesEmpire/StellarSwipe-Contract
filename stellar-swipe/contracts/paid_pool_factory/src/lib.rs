@@ -35,11 +35,29 @@ pub enum DataKey {
     Pool(Address, Address),
 }
 
-fn load(env: &Env) -> Result<Config, Error> {
+/// Ledgers per day at about five seconds per ledger.
+pub const DAY_IN_LEDGERS: u32 = 17_280;
+/// Pool registry entries should outlive a year of inactivity.
+pub const PERSISTENT_TTL_EXTEND_TO: u32 = 365 * DAY_IN_LEDGERS;
+pub const PERSISTENT_TTL_THRESHOLD: u32 = PERSISTENT_TTL_EXTEND_TO - 30 * DAY_IN_LEDGERS;
+/// Instance storage (config) is extended on every invocation.
+pub const INSTANCE_TTL_EXTEND_TO: u32 = 30 * DAY_IN_LEDGERS;
+pub const INSTANCE_TTL_THRESHOLD: u32 = INSTANCE_TTL_EXTEND_TO - DAY_IN_LEDGERS;
+
+fn bump_instance(env: &Env) {
     env.storage()
         .instance()
+        .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+}
+
+fn load(env: &Env) -> Result<Config, Error> {
+    let config = env
+        .storage()
+        .instance()
         .get(&DataKey::Config)
-        .ok_or(Error::NotInitialized)
+        .ok_or(Error::NotInitialized)?;
+    bump_instance(env);
+    Ok(config)
 }
 
 /// Collect the creation fee from `creator` unless they are the admin.
@@ -79,6 +97,7 @@ impl PaidPoolFactory {
                 treasury,
             },
         );
+        bump_instance(&env);
         Ok(())
     }
 
@@ -123,6 +142,9 @@ impl PaidPoolFactory {
             .with_current_contract(salt)
             .deploy_v2(config.pool_wasm, (lo, hi));
         env.storage().persistent().set(&key, &pool);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_TO);
         env.events()
             .publish((symbol_short!("pool_new"),), pool.clone());
         Ok(pool)
