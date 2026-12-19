@@ -386,6 +386,234 @@ fn swap_exact_in_allows_only_allowlisted_router_contract() {
 }
 }
 
+// ---------------------------------------------------------------------------
+// Amplification ramp (issue #1572)
+// ---------------------------------------------------------------------------
+
+fn stable_setup<'a>(amp: u32) -> (Env, PairPoolClient<'a>, Address, Address, Address) {
+    let (env, pool, user, a, b) = setup(5);
+    env.ledger().set_sequence_number(1_000);
+    pool.add_liquidity(&user, &100_000, &100_000);
+    pool.set_stable(&amp);
+    (env, pool, user, a, b)
+}
+
+#[test]
+fn ramp_a_interpolates_at_start_midpoint_and_end() {
+    let (env, pool, _user, _a, _b) = stable_setup(100);
+    let end = 1_000 + 2 * pair_pool::MIN_RAMP_LEDGERS;
+    pool.ramp_a(&300, &end);
+
+    assert_eq!(pool.get_current_a(), 100); // start
+    env.ledger().set_sequence_number(1_000 + pair_pool::MIN_RAMP_LEDGERS);
+    assert_eq!(pool.get_current_a(), 200); // midpoint
+    env.ledger().set_sequence_number(end);
+    assert_eq!(pool.get_current_a(), 300); // end
+    env.ledger().set_sequence_number(end + 1_000);
+    assert_eq!(pool.get_current_a(), 300); // stays at target
+    assert_eq!(pool.amp(), 300);
+}
+
+#[test]
+fn ramp_a_down_interpolates() {
+    let (env, pool, _user, _a, _b) = stable_setup(400);
+    let end = 1_000 + 2 * pair_pool::MIN_RAMP_LEDGERS;
+    pool.ramp_a(&100, &end);
+    env.ledger().set_sequence_number(1_000 + pair_pool::MIN_RAMP_LEDGERS);
+    assert_eq!(pool.get_current_a(), 250);
+}
+
+#[test]
+fn stop_ramp_a_freezes_current_value() {
+    let (env, pool, _user, _a, _b) = stable_setup(100);
+    let end = 1_000 + 2 * pair_pool::MIN_RAMP_LEDGERS;
+    pool.ramp_a(&300, &end);
+    env.ledger().set_sequence_number(1_000 + pair_pool::MIN_RAMP_LEDGERS);
+    assert_eq!(pool.stop_ramp_a(), 200);
+    env.ledger().set_sequence_number(end + 10);
+    assert_eq!(pool.get_current_a(), 200);
+    assert_eq!(pool.amp_ramp(), None);
+}
+
+#[test]
+fn ramp_a_rejects_unsafe_ramps() {
+    let (_env, pool, _user, _a, _b) = stable_setup(100);
+    let end = 1_000 + pair_pool::MIN_RAMP_LEDGERS;
+    assert_eq!(pool.try_ramp_a(&200, &(end - 1)), Err(Ok(Error::RampTooShort)));
+    assert_eq!(pool.try_ramp_a(&1_001, &end), Err(Ok(Error::InvalidAmp)));
+    assert_eq!(pool.try_ramp_a(&0, &end), Err(Ok(Error::InvalidAmp)));
+    pool.ramp_a(&200, &end);
+    assert_eq!(pool.try_ramp_a(&150, &(end + 5)), Err(Ok(Error::RampInProgress)));
+}
+
+#[test]
+fn ramp_a_requires_stable_pool() {
+    let (_env, pool, user, _a, _b) = setup(30);
+    pool.add_liquidity(&user, &10_000, &10_000);
+    assert_eq!(
+        pool.try_ramp_a(&200, &(pair_pool::MIN_RAMP_LEDGERS * 2)),
+        Err(Ok(Error::NotStablePool))
+    );
+}
+
+#[test]
+fn swaps_price_with_interpolated_a() {
+    let (env, pool, _user, a, _b) = stable_setup(10);
+    let before = pool.get_amount_out(&a, &10_000);
+    let end = 1_000 + 2 * pair_pool::MIN_RAMP_LEDGERS;
+    pool.ramp_a(&100, &end);
+    env.ledger().set_sequence_number(end);
+    // Higher A flattens the curve: same input buys more output.
+    assert!(pool.get_amount_out(&a, &10_000) > before);
+}
+
+// ---------------------------------------------------------------------------
+// Fee-on-transfer tokens (issue #1573)
+// ---------------------------------------------------------------------------
+
+/// Minimal token that burns 1% of every transfer.
+#[contract]
+pub struct FeeOnTransferToken;
+
+#[contractimpl]
+impl FeeOnTransferToken {
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        let bal: i128 = env.storage().persistent().get(&to).unwrap_or(0);
+        env.storage().persistent().set(&to, &(bal + amount));
+    }
+
+    pub fn balance(env: Env, id: Address) -> i128 {
+        env.storage().persistent().get(&id).unwrap_or(0)
+    }
+
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        from.require_auth();
+        let from_bal: i128 = env.storage().persistent().get(&from).unwrap_or(0);
+        assert!(from_bal >= amount, "insufficient balance");
+        let fee = amount / 100;
+        let to_bal: i128 = env.storage().persistent().get(&to).unwrap_or(0);
+        env.storage().persistent().set(&from, &(from_bal - amount));
+        env.storage().persistent().set(&to, &(to_bal + amount - fee));
+    }
+}
+
+fn fot_setup<'a>() -> (Env, PairPoolClient<'a>, Address, Address, Address) {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+    let fot = env.register(FeeOnTransferToken, ());
+    FeeOnTransferTokenClient::new(&env, &fot).mint(&user, &1_000_000);
+    let plain = token(&env, &admin, &user);
+    let id = env.register(PairPool, (admin, fot.clone(), plain.clone(), 30u32));
+    (env, PairPoolClient::new(&env, &id), user, fot, plain)
+}
+
+fn assert_reserves_match_balances(env: &Env, pool: &PairPoolClient, fot: &Address, plain: &Address) {
+    let r = pool.reserves();
+    assert_eq!(r.a, FeeOnTransferTokenClient::new(env, fot).balance(&pool.address));
+    assert_eq!(r.b, TokenClient::new(env, plain).balance(&pool.address));
+}
+
+#[test]
+fn fot_deposit_credits_actual_received_amount() {
+    let (env, pool, user, fot, plain) = fot_setup();
+    let (used_a, used_b, _) = pool.add_liquidity(&user, &100_000, &100_000);
+    assert_eq!(used_a, 99_000); // 1% burned in transfer
+    assert_eq!(used_b, 100_000);
+    assert_reserves_match_balances(&env, &pool, &fot, &plain);
+}
+
+#[test]
+fn fot_swap_prices_from_received_amount() {
+    let (env, pool, user, fot, plain) = fot_setup();
+    pool.add_liquidity(&user, &100_000, &100_000);
+    // The pool only receives 990 of 1_000, so the quote for 990 applies.
+    let expected = pool.get_amount_out(&fot, &990);
+    let out = pool.swap(&user, &fot, &1_000, &0);
+    assert_eq!(out, expected);
+    assert_reserves_match_balances(&env, &pool, &fot, &plain);
+
+    // Swapping the other way also keeps reserves equal to balances.
+    pool.swap(&user, &plain, &5_000, &1);
+    assert_reserves_match_balances(&env, &pool, &fot, &plain);
+}
+
+#[test]
+fn fot_exact_out_rejects_short_delivery() {
+    let (_env, pool, user, fot, plain) = fot_setup();
+    pool.add_liquidity(&user, &100_000, &100_000);
+    assert_eq!(
+        pool.try_swap_exact_out(&user, &fot, &plain, &1_000, &10_000),
+        Err(Ok(Error::InsufficientInputReceived))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic events (issue #1574)
+// ---------------------------------------------------------------------------
+
+fn diag_events(env: &Env, pool: &Address, kind: soroban_sdk::Symbol) -> soroban_sdk::Vec<soroban_sdk::Val> {
+    use soroban_sdk::testutils::Events as _;
+    let mut found = soroban_sdk::Vec::new(env);
+    for (contract, topics, data) in env.events().all().iter() {
+        if &contract == pool
+            && topics
+                == soroban_sdk::vec![env, pair_pool::diag::TOPIC.into_val(env), kind.into_val(env)]
+        {
+            found.push_back(data);
+        }
+    }
+    found
+}
+
+#[test]
+fn diagnostic_events_for_deposit_swap_and_withdraw() {
+    let (env, pool, user, a, b) = setup(30);
+
+    let (_, _, shares) = pool.add_liquidity(&user, &10_000, &10_000);
+    let dep = diag_events(&env, &pool.address, pair_pool::diag::DEPOSIT);
+    assert_eq!(dep.len(), 1);
+    let d: (Address, i128, i128, i128) = dep.get(0).unwrap().into_val(&env);
+    assert_eq!(d, (user.clone(), 10_000, 10_000, shares));
+    let res = diag_events(&env, &pool.address, pair_pool::diag::RESERVES);
+    let r: (i128, i128, i128) = res.last().unwrap().into_val(&env);
+    assert_eq!(r, (10_000, 10_000, shares));
+
+    let out = pool.swap(&user, &a, &1_000, &0);
+    let sw = diag_events(&env, &pool.address, pair_pool::diag::SWAP);
+    assert_eq!(sw.len(), 1);
+    let s: (Address, Address, i128, i128, i128) = sw.get(0).unwrap().into_val(&env);
+    assert_eq!(s, (a.clone(), b.clone(), 1_000, 1_000, out));
+    let fee = diag_events(&env, &pool.address, pair_pool::diag::FEE);
+    let f: (i128, u32, i128) = fee.last().unwrap().into_val(&env);
+    assert_eq!(f, (1_000, 30, 3));
+    let reserves = pool.reserves();
+    let res = diag_events(&env, &pool.address, pair_pool::diag::RESERVES);
+    let r: (i128, i128, i128) = res.last().unwrap().into_val(&env);
+    assert_eq!(r, (reserves.a, reserves.b, reserves.total_shares));
+
+    let (out_a, out_b) = pool.remove_liquidity(&user, &100);
+    let wd = diag_events(&env, &pool.address, pair_pool::diag::WITHDRAW);
+    assert_eq!(wd.len(), 1);
+    let w: (Address, i128, i128, i128) = wd.get(0).unwrap().into_val(&env);
+    assert_eq!(w, (user, 100, out_a, out_b));
+}
+
+#[test]
+fn diagnostic_auth_event_for_router_check() {
+    let (env, pool, user, a, _b) = setup(30);
+    pool.add_liquidity(&user, &10_000, &10_000);
+    let router = env.register(MockRouter, ());
+    StellarAssetClient::new(&env, &a).mint(&router, &1_000);
+    pool.set_router(&router, &true);
+    MockRouterClient::new(&env, &router).do_swap(&pool.address, &a, &100, &0);
+    let au = diag_events(&env, &pool.address, pair_pool::diag::AUTH);
+    assert_eq!(au.len(), 1);
+    let v: (Address, bool) = au.get(0).unwrap().into_val(&env);
+    assert_eq!(v, (router, true));
+}
+
 // ── #1601: spot price view ─────────────────────────────────────────────────
 
 #[test]
@@ -527,4 +755,5 @@ fn partial_fill_fills_fully_under_threshold_and_validates_inputs() {
         pool.try_swap_with_partial_fill(&user, &a, &50_000, &1_000_000, &100),
         Err(Ok(Error::SlippageExceeded))
     );
+}
 }

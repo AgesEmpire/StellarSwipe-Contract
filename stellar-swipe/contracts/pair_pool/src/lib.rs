@@ -63,19 +63,29 @@ pub enum Error {
     Overflow = 9,
     CallerNotAllowed = 10,
     InvalidFee = 11,
-    FlashLoanNotRepaid = 12,
+    /// An amplification ramp is already in progress (issue #1572).
+    RampInProgress = 12,
+    /// The ramp ends sooner than `MIN_RAMP_LEDGERS` from now.
+    RampTooShort = 13,
+    /// The ramp changes A by more than `MAX_AMP_CHANGE`x, or A is out of range.
+    InvalidAmp = 14,
+    /// Amplification ramps only apply to StableSwap pools.
+    NotStablePool = 15,
+    /// A fee-on-transfer token delivered less than the exact input required
+    /// (issue #1573).
+    InsufficientInputReceived = 16,
     /// The token is on the admin-managed blacklist (issue #1568).
-    TokenBlacklisted = 13,
+    TokenBlacklisted = 17,
     /// Storage is already at the current schema version (issue #1567).
-    AlreadyMigrated = 14,
+    AlreadyMigrated = 18,
     /// No limit order exists for the given id (issue #1570).
-    OrderNotFound = 15,
+    OrderNotFound = 19,
     /// The pool price has not reached the order's target price.
-    PriceNotReached = 16,
+    PriceNotReached = 20,
     /// Only the order owner may cancel it.
-    NotOrderOwner = 17,
+    NotOrderOwner = 21,
     /// The requested token pair is not served by this pool.
-    PoolNotFound = 18,
+    PoolNotFound = 22,
 }
 
 #[contracttype]
@@ -160,6 +170,144 @@ pub enum DataKey {
     NextOrderId,
     /// Total token_in escrowed by open limit orders, per token.
     OrderEscrow(Address),
+    AmpRamp,
+}
+
+/// Largest allowed StableSwap amplification coefficient.
+pub const MAX_AMP: u32 = 1_000_000;
+/// Maximum multiplicative change of A within a single ramp.
+pub const MAX_AMP_CHANGE: u32 = 10;
+/// Minimum ramp duration (~1 day of ledgers).
+pub const MIN_RAMP_LEDGERS: u32 = DAY_IN_LEDGERS;
+
+/// Linear ramp of the StableSwap amplification coefficient (issue #1572).
+///
+/// A moves from `initial_a` at `initial_ledger` to `future_a` at
+/// `future_ledger`, so an A change can never be applied in a single block and
+/// sandwiched.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AmpRamp {
+    pub initial_a: u32,
+    pub future_a: u32,
+    pub initial_ledger: u32,
+    pub future_ledger: u32,
+}
+
+impl AmpRamp {
+    /// Effective A at `ledger`, linearly interpolated.
+    pub fn a_at(&self, ledger: u32) -> u32 {
+        if ledger >= self.future_ledger || self.future_ledger <= self.initial_ledger {
+            return self.future_a;
+        }
+        if ledger <= self.initial_ledger {
+            return self.initial_a;
+        }
+        let elapsed = u64::from(ledger - self.initial_ledger);
+        let duration = u64::from(self.future_ledger - self.initial_ledger);
+        let a0 = u64::from(self.initial_a);
+        let a1 = u64::from(self.future_a);
+        let a = if a1 >= a0 {
+            a0 + (a1 - a0) * elapsed / duration
+        } else {
+            a0 - (a0 - a1) * elapsed / duration
+        };
+        a as u32
+    }
+}
+
+/// Effective amplification coefficient for the current ledger.
+fn current_amp(env: &Env, config: &Config) -> u32 {
+    match env
+        .storage()
+        .instance()
+        .get::<_, AmpRamp>(&DataKey::AmpRamp)
+    {
+        Some(ramp) => ramp.a_at(env.ledger().sequence()),
+        None => config.amp,
+    }
+}
+
+/// Structured diagnostic events for off-chain debugging (issue #1574).
+///
+/// Topic convention: every diagnostic is published as `("diag", <kind>)`.
+/// The fixed first topic lets indexers subscribe to all diagnostics with one
+/// filter without colliding with business events (`flash`, `sync`, ...);
+/// `<kind>` is a lowercase `symbol_short!` naming the execution point.
+/// Data is always a tuple so fields can be appended without breaking
+/// decoders.
+///
+/// | kind       | data                                                         |
+/// |------------|--------------------------------------------------------------|
+/// | `swap`     | `(token_in, token_out, amount_in, received_in, amount_out)`  |
+/// | `deposit`  | `(user, received_a, received_b, shares)`                     |
+/// | `withdraw` | `(user, shares, out_a, out_b)`                               |
+/// | `reserves` | `(reserve_a, reserve_b, total_shares)` after every update    |
+/// | `fee`      | `(amount_in, fee_bps, fee)`                                  |
+/// | `auth`     | `(caller, granted)` for allowlist / admin checks             |
+/// | `error`    | `(op, error_code)` where `op` is the failing entry point     |
+///
+/// `error` events are published right before an entry point returns `Err`.
+/// The failed invocation's events are rolled back from the ledger, but the
+/// host keeps them in the diagnostic event stream (flagged as failed), which
+/// is what transaction tracing and simulation tooling display.
+pub mod diag {
+    use super::{Error, Reserves};
+    use soroban_sdk::{symbol_short, Address, Env, Symbol};
+
+    pub const TOPIC: Symbol = symbol_short!("diag");
+    pub const SWAP: Symbol = symbol_short!("swap");
+    pub const DEPOSIT: Symbol = symbol_short!("deposit");
+    pub const WITHDRAW: Symbol = symbol_short!("withdraw");
+    pub const RESERVES: Symbol = symbol_short!("reserves");
+    pub const FEE: Symbol = symbol_short!("fee");
+    pub const AUTH: Symbol = symbol_short!("auth");
+    pub const ERROR: Symbol = symbol_short!("error");
+
+    pub fn swap(
+        env: &Env,
+        token_in: &Address,
+        token_out: &Address,
+        amount_in: i128,
+        received_in: i128,
+        amount_out: i128,
+    ) {
+        env.events().publish(
+            (TOPIC, SWAP),
+            (token_in.clone(), token_out.clone(), amount_in, received_in, amount_out),
+        );
+    }
+
+    pub fn deposit(env: &Env, user: &Address, received_a: i128, received_b: i128, shares: i128) {
+        env.events()
+            .publish((TOPIC, DEPOSIT), (user.clone(), received_a, received_b, shares));
+    }
+
+    pub fn withdraw(env: &Env, user: &Address, shares: i128, out_a: i128, out_b: i128) {
+        env.events()
+            .publish((TOPIC, WITHDRAW), (user.clone(), shares, out_a, out_b));
+    }
+
+    pub fn reserves(env: &Env, reserves: &Reserves) {
+        env.events().publish(
+            (TOPIC, RESERVES),
+            (reserves.a, reserves.b, reserves.total_shares),
+        );
+    }
+
+    pub fn fee(env: &Env, amount_in: i128, fee_bps: u32, fee: i128) {
+        env.events().publish((TOPIC, FEE), (amount_in, fee_bps, fee));
+    }
+
+    pub fn auth(env: &Env, caller: &Address, granted: bool) {
+        env.events().publish((TOPIC, AUTH), (caller.clone(), granted));
+    }
+
+    /// Publish an `error` diagnostic and hand the error back for `return Err(..)`.
+    pub fn fail(env: &Env, op: Symbol, err: Error) -> Error {
+        env.events().publish((TOPIC, ERROR), (op, err as u32));
+        err
+    }
 }
 
 /// Current storage schema version written by the constructor and `migrate`.
@@ -312,8 +460,26 @@ fn set_shares(env: &Env, who: &Address, shares: i128) {
     storage.extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
 }
 
-fn pull(env: &Env, token: &Address, from: &Address, amount: i128) {
-    token::Client::new(env, token).transfer(from, &env.current_contract_address(), &amount);
+/// Transfer `amount` of `token` from `from` into the pool and return the
+/// amount actually received (issue #1573).
+///
+/// Fee-on-transfer (deflationary) tokens deliver less than `amount`, so the
+/// pool measures its own balance before and after the transfer and every
+/// caller credits reserves / prices swaps with the measured amount instead of
+/// trusting the input parameter.
+fn pull(env: &Env, token: &Address, from: &Address, amount: i128) -> Result<i128, Error> {
+    let client = token::Client::new(env, token);
+    let this = env.current_contract_address();
+    let before = client.balance(&this);
+    client.transfer(from, &this, &amount);
+    let received = client
+        .balance(&this)
+        .checked_sub(before)
+        .ok_or(Error::Overflow)?;
+    if received <= 0 {
+        return Err(Error::InsufficientInputReceived);
+    }
+    Ok(received)
 }
 
 fn push(env: &Env, token: &Address, to: &Address, amount: i128) {
@@ -752,13 +918,89 @@ impl PairPool {
     pub fn set_stable(env: Env, amp: u32) -> Result<(), Error> {
         let (mut config, _) = load(&env)?;
         config.admin.require_auth();
-        if amp == 0 {
+        if amp == 0 || amp > MAX_AMP {
             return Err(Error::InvalidConfig);
         }
         config.pool_type = PoolType::Stable;
         config.amp = amp;
         env.storage().instance().set(&DataKey::Config, &config);
+        env.storage().instance().remove(&DataKey::AmpRamp);
         Ok(())
+    }
+
+    /// Admin: start a gradual ramp of the amplification coefficient from its
+    /// current value to `new_a`, reaching it at `end_ledger` (issue #1572).
+    ///
+    /// The ramp must last at least `MIN_RAMP_LEDGERS` and may change A by at
+    /// most `MAX_AMP_CHANGE`x in either direction.
+    pub fn ramp_a(env: Env, new_a: u32, end_ledger: u32) -> Result<AmpRamp, Error> {
+        let (mut config, _) = load(&env)?;
+        config.admin.require_auth();
+        if config.pool_type != PoolType::Stable {
+            return Err(Error::NotStablePool);
+        }
+        let now = env.ledger().sequence();
+        if let Some(ramp) = env.storage().instance().get::<_, AmpRamp>(&DataKey::AmpRamp) {
+            if now < ramp.future_ledger {
+                return Err(Error::RampInProgress);
+            }
+        }
+        if end_ledger < now.saturating_add(MIN_RAMP_LEDGERS) {
+            return Err(Error::RampTooShort);
+        }
+        if new_a == 0 || new_a > MAX_AMP {
+            return Err(Error::InvalidAmp);
+        }
+        let current = current_amp(&env, &config);
+        let (lo, hi) = if new_a > current { (current, new_a) } else { (new_a, current) };
+        if u64::from(hi) > u64::from(lo) * u64::from(MAX_AMP_CHANGE) {
+            return Err(Error::InvalidAmp);
+        }
+        let ramp = AmpRamp {
+            initial_a: current,
+            future_a: new_a,
+            initial_ledger: now,
+            future_ledger: end_ledger,
+        };
+        // Keep the stored A at the ramp's starting value; `current_amp`
+        // interpolates from the ramp while it exists.
+        config.amp = current;
+        env.storage().instance().set(&DataKey::Config, &config);
+        env.storage().instance().set(&DataKey::AmpRamp, &ramp);
+        env.events().publish(
+            (symbol_short!("amp_ramp"),),
+            (current, new_a, now, end_ledger),
+        );
+        Ok(ramp)
+    }
+
+    /// Admin: stop an in-progress ramp, freezing A at its current
+    /// interpolated value. Returns that value.
+    pub fn stop_ramp_a(env: Env) -> Result<u32, Error> {
+        let (mut config, _) = load(&env)?;
+        config.admin.require_auth();
+        let current = current_amp(&env, &config);
+        config.amp = current;
+        env.storage().instance().set(&DataKey::Config, &config);
+        env.storage().instance().remove(&DataKey::AmpRamp);
+        env.events().publish(
+            (symbol_short!("amp_stop"),),
+            (current, env.ledger().sequence()),
+        );
+        Ok(current)
+    }
+
+    /// Effective amplification coefficient at the current ledger,
+    /// interpolated while a ramp is in progress.
+    pub fn get_current_a(env: Env) -> Result<u32, Error> {
+        let (config, _) = load(&env)?;
+        Ok(current_amp(&env, &config))
+    }
+
+    /// Active (or last completed) amplification ramp, if any.
+    pub fn amp_ramp(env: Env) -> Result<Option<AmpRamp>, Error> {
+        load(&env)?;
+        Ok(env.storage().instance().get(&DataKey::AmpRamp))
     }
 
     /// Admin: configure flash loan fee in basis points.
@@ -884,10 +1126,27 @@ impl PairPool {
             (used_a, used_b, shares)
         };
         if shares <= 0 || used_a <= 0 || used_b <= 0 {
-            return Err(Error::InvalidAmount);
+            return Err(diag::fail(&env, diag::DEPOSIT, Error::InvalidAmount));
         }
-        pull(&env, &config.token_a, &user, used_a);
-        pull(&env, &config.token_b, &user, used_b);
+        // Credit and mint from the amounts actually received: for
+        // fee-on-transfer tokens these are below `used_a` / `used_b`.
+        let received_a = pull(&env, &config.token_a, &user, used_a)?;
+        let received_b = pull(&env, &config.token_b, &user, used_b)?;
+        let shares = if received_a == used_a && received_b == used_b {
+            shares
+        } else if reserves.total_shares == 0 {
+            isqrt(received_a.checked_mul(received_b).ok_or(Error::Overflow)?)
+        } else {
+            mul_div(received_a, reserves.total_shares, reserves.a)?.min(mul_div(
+                received_b,
+                reserves.total_shares,
+                reserves.b,
+            )?)
+        };
+        if shares <= 0 {
+            return Err(diag::fail(&env, diag::DEPOSIT, Error::InvalidAmount));
+        }
+        let (used_a, used_b) = (received_a, received_b);
         reserves.a = reserves.a.checked_add(used_a).ok_or(Error::Overflow)?;
         reserves.b = reserves.b.checked_add(used_b).ok_or(Error::Overflow)?;
         let before = shares_of(&env, &user);
@@ -899,6 +1158,8 @@ impl PairPool {
         let after = before + shares;
         set_shares(&env, &user, after);
         Self::settle_user_reward(&env, &user, before, after);
+        diag::deposit(&env, &user, used_a, used_b, shares);
+        diag::reserves(&env, &reserves);
         Ok((used_a, used_b, shares))
     }
 
@@ -907,7 +1168,7 @@ impl PairPool {
         let (config, mut reserves) = load(&env)?;
         let held = shares_of(&env, &user);
         if shares <= 0 || shares > held {
-            return Err(Error::InsufficientShares);
+            return Err(diag::fail(&env, diag::WITHDRAW, Error::InsufficientShares));
         }
         Self::sync_rewards(&env, &reserves);
         let out_a = mul_div(reserves.a, shares, reserves.total_shares)?;
@@ -921,6 +1182,8 @@ impl PairPool {
         Self::settle_user_reward(&env, &user, held, after);
         push(&env, &config.token_a, &user, out_a);
         push(&env, &config.token_b, &user, out_b);
+        diag::withdraw(&env, &user, shares, out_a, out_b);
+        diag::reserves(&env, &reserves);
         Ok((out_a, out_b))
     }
 
@@ -947,7 +1210,13 @@ impl PairPool {
             return Err(Error::InsufficientLiquidity);
         }
         let out = match config.pool_type {
-            PoolType::Stable => stable_out(reserve_in, reserve_out, amount_in, config.amp, config.fee_bps)?,
+            PoolType::Stable => stable_out(
+                reserve_in,
+                reserve_out,
+                amount_in,
+                current_amp(&env, &config),
+                config.fee_bps,
+            )?,
             PoolType::ConstantProduct => cp_out(reserve_in, reserve_out, amount_in, config.fee_bps)?,
         };
         if out <= 0 {
@@ -964,13 +1233,14 @@ impl PairPool {
         min_out: i128,
     ) -> Result<i128, Error> {
         user.require_auth();
+        let op = diag::SWAP;
         let (config, mut reserves) = load(&env)?;
         let a_in = token_in == config.token_a;
         if !a_in && token_in != config.token_b {
-            return Err(Error::UnknownToken);
+            return Err(diag::fail(&env, op, Error::UnknownToken));
         }
         if amount_in <= 0 {
-            return Err(Error::InvalidAmount);
+            return Err(diag::fail(&env, op, Error::InvalidAmount));
         }
         ensure_pool_tokens_allowed(&env, &config)?;
         let token_out = if a_in {
@@ -1025,7 +1295,7 @@ impl PairPool {
             (reserves.b, reserves.a, config.token_a.clone())
         };
         if reserve_in <= 0 || reserve_out <= 0 {
-            return Err(Error::InsufficientLiquidity);
+            return Err(diag::fail(&env, op, Error::InsufficientLiquidity));
         }
         let max_impact = i128::from(max_price_impact_bps);
         let fits = |x: i128| -> Result<Option<i128>, Error> {
@@ -1083,10 +1353,12 @@ impl PairPool {
         if reserve_x <= 0 || reserve_y <= 0 {
             return Err(Error::InsufficientLiquidity);
         }
-        Ok((
-            mul_div(reserve_y, PRICE_SCALE, reserve_x)?,
-            mul_div(reserve_x, PRICE_SCALE, reserve_y)?,
-        ))
+        env.storage().instance().set(&DataKey::Reserves, &reserves);
+        // Update TWAP accumulator after every swap.
+        update_twap(&env, &reserves);
+        diag::swap(&env, &token_in, &token_out, amount_in, received, out);
+        diag::reserves(&env, &reserves);
+        Ok(out)
     }
 
     /// Volume and fee statistics (#1565). The window fields read as zero once
@@ -1205,7 +1477,13 @@ impl PairPool {
         let fee_denom = BPS - i128::from(config.fee_bps);
         let amount_in = mul_div_ceil(net_in, BPS, fee_denom)?;
         if amount_in <= 0 || amount_in > max_amount_in {
-            return Err(Error::SlippageExceeded);
+            return Err(diag::fail(&env, diag::SWAP, Error::SlippageExceeded));
+        }
+        // A fee-on-transfer token would deliver less than the input the curve
+        // requires for `amount_out`; refuse rather than under-collateralize.
+        let received = pull(&env, &token_in, &user, amount_in)?;
+        if received < amount_in {
+            return Err(diag::fail(&env, diag::SWAP, Error::InsufficientInputReceived));
         }
         settle_swap(&env, &user, &config, &mut reserves, a_in, &token_in, &expected_out, amount_in, amount_out)?;
         Ok(amount_in)
@@ -1247,8 +1525,10 @@ impl PairPool {
         min_out: i128,
     ) -> Result<i128, Error> {
         caller.require_auth();
-        if !Self::is_router_allowed(env.clone(), caller.clone())? {
-            return Err(Error::CallerNotAllowed);
+        let allowed = Self::is_router_allowed(env.clone(), caller.clone())?;
+        diag::auth(&env, &caller, allowed);
+        if !allowed {
+            return Err(diag::fail(&env, diag::SWAP, Error::CallerNotAllowed));
         }
         let (config, mut reserves) = load(&env)?;
         let a_in = token_in == config.token_a;
@@ -1267,10 +1547,11 @@ impl PairPool {
         if reserve_in <= 0 || reserve_out <= 0 {
             return Err(Error::InsufficientLiquidity);
         }
-        let net = mul_div(amount_in, BPS - i128::from(config.fee_bps), BPS)?;
+        let received = pull(&env, &token_in, &caller, amount_in)?;
+        let net = mul_div(received, BPS - i128::from(config.fee_bps), BPS)?;
         let out = mul_div(reserve_out, net, reserve_in + net)?;
         if out <= 0 || out < min_out {
-            return Err(Error::SlippageExceeded);
+            return Err(diag::fail(&env, diag::SWAP, Error::SlippageExceeded));
         }
         settle_swap(&env, &caller, &config, &mut reserves, a_in, &token_in, &token_out, amount_in, out)?;
         Ok(out)
@@ -1404,8 +1685,8 @@ impl PairPool {
             .get::<_, RewardState>(&DataKey::RewardState)
             .ok_or(Error::InvalidConfig)?;
         ensure_not_blacklisted(&env, &rs.reward_token)?;
-        pull(&env, &rs.reward_token, &funder, amount);
-        rs.reward_reserve = rs.reward_reserve.checked_add(amount).ok_or(Error::Overflow)?;
+        let received = pull(&env, &rs.reward_token, &funder, amount)?;
+        rs.reward_reserve = rs.reward_reserve.checked_add(received).ok_or(Error::Overflow)?;
         env.storage().instance().set(&DataKey::RewardState, &rs);
         Ok(())
     }
@@ -1755,7 +2036,8 @@ impl PairPool {
     }
 
     pub fn amp(env: Env) -> Result<u32, Error> {
-        Ok(load(&env)?.0.amp)
+        let (config, _) = load(&env)?;
+        Ok(current_amp(&env, &config))
     }
 
     pub fn shares(env: Env, who: Address) -> Result<i128, Error> {
