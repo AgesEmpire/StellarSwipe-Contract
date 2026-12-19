@@ -46,6 +46,10 @@ path = "tests/pool_deprecation.rs"
 name = "flash_loan"
 path = "tests/flash_loan.rs"
 
+[[test]]
+name = "lp_share_token"
+path = "tests/lp_share_token.rs"
+
 [[bench]]
 name = "batch_authorization"
 harness = false
