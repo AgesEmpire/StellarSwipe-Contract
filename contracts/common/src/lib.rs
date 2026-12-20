@@ -23,7 +23,7 @@ pub const LOCK_BOOST_BPS: i128 = 15_000;
 /// Minimum number of ledgers that must elapse between a commit and its reveal.
 pub const MIN_COMMIT_REVEAL_DELAY: u32 = 5;
 
-/// Temporary storage key used to track an active reentrancy lock.
+/// Instance storage key holding the `locked` boolean reentrancy flag.
 const REENTRANCY_LOCK_KEY: symbol_short = symbol_short!("reentrant");
 
 /// Persistent storage key for the admin-configurable flash loan fee (in bps).
@@ -310,19 +310,50 @@ pub enum FlashLoanError {
     NotRepaid,
 }
 
-/// Acquires the reentrancy lock in temporary storage.
+/// Acquires the reentrancy lock in instance storage.
 ///
-/// Panics with [`ContractError::Reentrant`] if the lock is already held.
+/// The lock is a `locked` boolean flag stored in instance storage and acts as
+/// a mutex for the duration of the call. Panics with
+/// [`ContractError::Reentrant`] if the lock is already held.
 pub fn lock(env: &Env) {
-    if env.storage().temporary().has(&REENTRANCY_LOCK_KEY) {
+    if env
+        .storage()
+        .instance()
+        .get::<_, bool>(&REENTRANCY_LOCK_KEY)
+        .unwrap_or(false)
+    {
         panic!("{:?}", ContractError::Reentrant);
     }
-    env.storage().temporary().set(&REENTRANCY_LOCK_KEY, &true);
+    env.storage().instance().set(&REENTRANCY_LOCK_KEY, &true);
 }
 
-/// Releases the reentrancy lock from temporary storage.
+/// Releases the reentrancy lock from instance storage.
 pub fn unlock(env: &Env) {
-    env.storage().temporary().remove(&REENTRANCY_LOCK_KEY);
+    env.storage().instance().set(&REENTRANCY_LOCK_KEY, &false);
+}
+
+/// Returns `true` while the reentrancy lock is held.
+pub fn is_locked(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get::<_, bool>(&REENTRANCY_LOCK_KEY)
+        .unwrap_or(false)
+}
+
+/// Runs `f` under the reentrancy guard.
+///
+/// Acquires the lock before `f` runs and releases it afterwards, even when `f`
+/// returns an error. Panics with [`ContractError::Reentrant`] if the lock is
+/// already held, which blocks reentrant calls made from a malicious token
+/// contract during an external transfer.
+pub fn with_reentrancy_guard<T, F>(env: &Env, f: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    lock(env);
+    let result = f();
+    unlock(env);
+    result
 }
 
 /// Returns the configured flash loan fee in basis points, defaulting to
