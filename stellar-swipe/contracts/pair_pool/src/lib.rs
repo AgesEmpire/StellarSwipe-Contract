@@ -86,6 +86,8 @@ pub enum Error {
     NotOrderOwner = 21,
     /// The requested token pair is not served by this pool.
     PoolNotFound = 22,
+    /// The swap deadline has passed (issue #1656).
+    DeadlineExpired = 23,
 }
 
 #[contracttype]
