@@ -173,7 +173,14 @@ pub enum DataKey {
     /// Total token_in escrowed by open limit orders, per token.
     OrderEscrow(Address),
     AmpRamp,
+    /// Protocol fee in basis points, deducted from swap output (issue #1673).
+    ProtocolFeeBps,
+    /// Treasury address receiving protocol fees (issue #1673).
+    Treasury,
 }
+
+/// Maximum protocol fee, in basis points (1%).
+pub const MAX_PROTOCOL_FEE_BPS: u32 = 100;
 
 /// Largest allowed StableSwap amplification coefficient.
 pub const MAX_AMP: u32 = 1_000_000;
@@ -685,6 +692,28 @@ fn fee_of(config: &Config, amount_in: i128) -> Result<i128, Error> {
     Ok(amount_in - mul_div(amount_in, BPS - i128::from(config.fee_bps), BPS)?)
 }
 
+/// Protocol fee in basis points, zero when unset.
+fn protocol_fee_bps(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::ProtocolFeeBps)
+        .unwrap_or(0u32)
+}
+
+/// Treasury address receiving protocol fees, if configured.
+fn treasury(env: &Env) -> Option<Address> {
+    env.storage().instance().get(&DataKey::Treasury)
+}
+
+/// Protocol fee deducted from a swap's output before the LP fee calculation.
+fn protocol_fee_of(env: &Env, out: i128) -> Result<i128, Error> {
+    let bps = protocol_fee_bps(env);
+    if bps == 0 {
+        return Ok(0);
+    }
+    mul_div(out, i128::from(bps), BPS)
+}
+
 /// Slippage of `out` against the pre-trade spot price, in bps, with the pool
 /// fee excluded so only the curve's price movement is measured.
 fn curve_impact_bps(
@@ -821,6 +850,15 @@ fn settle_swap(
     if prices.is_empty() {
         if let Some(price) = spot_price(reserves) {
             push_price(&mut prices, price);
+        }
+    }
+    // Protocol fee is taken from the swap output before the LP fee
+    // calculation; when it is zero no transfer to the treasury occurs.
+    let protocol_fee = protocol_fee_of(env, out)?;
+    let out = out.checked_sub(protocol_fee).ok_or(Error::Overflow)?;
+    if protocol_fee > 0 {
+        if let Some(treasury) = treasury(env) {
+            push(env, token_out, &treasury, protocol_fee);
         }
     }
     pull(env, token_in, user, amount_in);
@@ -1003,6 +1041,26 @@ impl PairPool {
     pub fn amp_ramp(env: Env) -> Result<Option<AmpRamp>, Error> {
         load(&env)?;
         Ok(env.storage().instance().get(&DataKey::AmpRamp))
+    }
+
+    /// Admin: set the protocol fee (capped at [`MAX_PROTOCOL_FEE_BPS`]) and the
+    /// treasury address that receives it (issue #1673).
+    pub fn set_protocol_fee(env: Env, bps: u32, treasury: Address) -> Result<(), Error> {
+        let (config, _) = load(&env)?;
+        config.admin.require_auth();
+        if bps > MAX_PROTOCOL_FEE_BPS {
+            return Err(Error::InvalidFee);
+        }
+        let storage = env.storage().instance();
+        storage.set(&DataKey::ProtocolFeeBps, &bps);
+        storage.set(&DataKey::Treasury, &treasury);
+        Ok(())
+    }
+
+    /// Current protocol fee in basis points and treasury address.
+    pub fn get_protocol_fee(env: Env) -> Result<(u32, Option<Address>), Error> {
+        load(&env)?;
+        Ok((protocol_fee_bps(&env), treasury(&env)))
     }
 
     /// Admin: configure flash loan fee in basis points.

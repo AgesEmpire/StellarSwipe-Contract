@@ -78,6 +78,9 @@ pub enum AdminError {
     /// `migrate_signals_v1_to_v2` expects as a precondition. Migration logic
     /// does not run when this is returned — no state is touched.
     IncompatibleStorageLayout = 36,
+    /// Issue #1672: provider's reputation score is below the admin-configured
+    /// minimum required to register a signal.
+    ReputationBelowMinimum = 37,
 }
 
 impl AdminError {
