@@ -19,7 +19,9 @@ mod ingestion_tests;
 pub mod window;
 
 use query_cache::QueryType;
-use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, Symbol};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, Symbol,
+};
 use stellar_swipe_common::SECONDS_PER_WEEK;
 
 const SCHEMA_VERSION: u32 = 1;
@@ -111,7 +113,13 @@ enum DataKey {
     ProviderRiskScore(Address),
     /// Highest analytics checkpoint (event cursor) processed so far.
     Checkpoint,
+    /// Storage schema version (issue #1669). Absent means v1.
+    StorageVersion,
 }
+
+/// Current storage schema version (issue #1669). Bump when `migrate` gains a
+/// new step.
+pub const STORAGE_VERSION: u32 = 1;
 
 // ── Contract ──────────────────────────────────────────────────────────────────
 
@@ -641,6 +649,54 @@ impl AnalyticsContract {
             .expect("not initialized");
         admin.require_auth();
         query_cache::invalidate(&env, query_type);
+    }
+
+    // ── Issue #1669: upgradeable contract pattern ─────────────────────────────
+
+    /// Read-only: the stored storage schema version. Storage written before
+    /// versioning existed reports `1`.
+    pub fn get_storage_version(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::StorageVersion)
+            .unwrap_or(1)
+    }
+
+    /// Admin: replace this contract's executable with `new_wasm_hash`, which
+    /// must already have been uploaded to the network. Storage is untouched by
+    /// the swap — call [`Self::migrate`] afterwards if the new code expects a
+    /// different schema.
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        admin.require_auth();
+        env.deployer().update_current_contract_wasm(new_wasm_hash);
+    }
+
+    /// Admin: bring storage up to [`STORAGE_VERSION`] after an upgrade.
+    /// Idempotent — returns the version now in effect, and does nothing when
+    /// storage is already current.
+    pub fn migrate(env: Env) -> u32 {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        admin.require_auth();
+
+        let version = Self::get_storage_version(env.clone());
+        if version >= STORAGE_VERSION {
+            return version;
+        }
+        // v1 is the baseline layout: nothing to rewrite yet. Future schema
+        // changes add their rewrite steps here, bumping STORAGE_VERSION.
+        env.storage()
+            .instance()
+            .set(&DataKey::StorageVersion, &STORAGE_VERSION);
+        STORAGE_VERSION
     }
 }
 
