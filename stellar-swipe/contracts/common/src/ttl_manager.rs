@@ -23,6 +23,13 @@ pub const HOT_KEY_TTL_TARGET_LEDGERS: u32 = 518_400;
 /// the operation when the TTL is already above this value.
 pub const HOT_KEY_TTL_THRESHOLD_LEDGERS: u32 = 103_680;
 
+/// Minimum TTL (ledgers) a persistent entry must retain before it is bumped.
+/// Aliased to the hot-key threshold so the whole workspace shares one policy.
+pub const MIN_TTL: u32 = HOT_KEY_TTL_THRESHOLD_LEDGERS;
+
+/// Target TTL (ledgers) after an extend: ~30 days at 5-second ledger close.
+pub const TARGET_TTL: u32 = HOT_KEY_TTL_TARGET_LEDGERS;
+
 /// Extend the TTL of a **persistent** storage entry identified by `key` if its
 /// remaining TTL is below [`HOT_KEY_TTL_THRESHOLD_LEDGERS`].
 ///
