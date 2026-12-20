@@ -15,6 +15,37 @@
 
 use soroban_sdk::{contracterror, contracttype, Address, Env, Symbol};
 
+/// Integer square root of `n` (floor), for seeding initial LP token supply
+/// proportional to `sqrt(amount_a * amount_b)` (Issue #1657).
+pub fn isqrt(n: u128) -> u128 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+/// Initial LP token supply for a pool seeded with `amount_a` and `amount_b`:
+/// `sqrt(amount_a * amount_b)` (Issue #1657).
+pub fn initial_lp_supply(amount_a: i128, amount_b: i128) -> Result<i128, LiquidityPoolError> {
+    if amount_a <= 0 || amount_b <= 0 {
+        return Err(LiquidityPoolError::InvalidInitialAmount);
+    }
+    let product = (amount_a as u128)
+        .checked_mul(amount_b as u128)
+        .ok_or(LiquidityPoolError::InvalidInitialAmount)?;
+    let root = isqrt(product);
+    if root == 0 || root > i128::MAX as u128 {
+        return Err(LiquidityPoolError::InvalidInitialAmount);
+    }
+    Ok(root as i128)
+}
+
 /// Default minimum-liquidity threshold for pools without an explicit override:
 /// no restriction. Pools opt in to a floor via [`set_min_liquidity_threshold`].
 pub const DEFAULT_MIN_LIQUIDITY_THRESHOLD: i128 = 0;
@@ -25,6 +56,10 @@ pub const DEFAULT_MIN_LIQUIDITY_THRESHOLD: i128 = 0;
 pub enum LiquidityPoolError {
     /// The withdrawal would bring the pool's balance below its configured minimum.
     BelowMinimumLiquidity = 1,
+    /// The pool has already been initialized (Issue #1657).
+    AlreadyInitialized = 2,
+    /// Initial reserve amounts must be positive and yield a non-zero LP supply.
+    InvalidInitialAmount = 3,
 }
 
 #[contracttype]
