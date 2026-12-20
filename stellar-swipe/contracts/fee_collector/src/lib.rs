@@ -335,6 +335,20 @@ impl FeeCollector {
         Ok(())
     }
 
+    /// Admin-only: transfer the stored admin role to `new_admin`.
+    ///
+    /// Requires authorization from the *current* admin. After this call the
+    /// previous admin no longer passes the admin guards on any entry point.
+    pub fn transfer_admin(env: Env, new_admin: Address) -> Result<(), ContractError> {
+        if !is_initialized(&env) {
+            return Err(ContractError::NotInitialized);
+        }
+        let admin = get_admin(&env);
+        admin.require_auth();
+        set_admin(&env, &new_admin);
+        Ok(())
+    }
+
     /// Admin-only: pause fund-moving operations.
     pub fn pause(env: Env) -> Result<(), ContractError> {
         if !is_initialized(&env) {
