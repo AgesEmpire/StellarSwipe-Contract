@@ -399,12 +399,14 @@ pub fn flash_loan(
 
 /// Event schema emitted by this module.
 ///
-/// - `swap`: topics `(symbol_short!("swap"), token_in, token_out)` with data
-///   `(amount_in, amount_out)`.
-/// - `add_liquidity`: topics `(symbol_short!("add_liquidity"), token_a, token_b)`
-///   with data `(amount_a, amount_b)`.
-/// - `remove_liquidity`: topics `(symbol_short!("remove_liquidity"), token_a, token_b)`
-///   with data `(amount_a, amount_b)`.
+/// - `swap_executed`: topics `(swap_exec, from, to)` with data
+///   `(token_in, token_out, amount_in, amount_out)`.
+/// - `liquidity_added`: topics `(liq_added, provider)` with data
+///   `(token_a, token_b, amount_a, amount_b)`.
+/// - `liquidity_removed`: topics `(liq_removed, provider)` with data
+///   `(token_a, token_b, amount_a, amount_b)`.
+///
+/// See [`event_topics`] for the full naming convention.
 ///
 /// Executes a token swap: pulls `amount` of `token_in` from `from` and sends
 /// `amount_out` of `token_out` to `to`.
@@ -443,10 +445,7 @@ pub fn swap(
     token_in_client.transfer(from, &env.current_contract_address(), &amount);
     token_out_client.transfer(&env.current_contract_address(), to, &amount_out);
 
-    env.events().publish(
-        (symbol_short!("swap"), token_in.clone(), token_out.clone()),
-        (amount, amount_out),
-    );
+    emit_swap_executed(env, from, to, token_in, token_out, amount, amount_out);
 
     unlock(env);
     Ok(amount_out)
@@ -720,6 +719,148 @@ pub fn swap_with_oracle(
     swap(env, from, to, token_in, token_out, amount, amount_out, min_received)
 }
 
+/// Canonical event topic naming convention (issue #1666).
+///
+/// Every state-changing entrypoint publishes a typed event whose first topic
+/// is the snake_case event name as a `Symbol`, followed by the addresses that
+/// identify the actor(s) of the operation. The event payload carries the
+/// remaining addresses and all amounts.
+///
+/// | Event              | Topics                                   | Data                                  |
+/// |--------------------|------------------------------------------|---------------------------------------|
+/// | `swap_executed`    | `(swap_executed, from, to)`              | `(token_in, token_out, amount_in, amount_out)` |
+/// | `liquidity_added`  | `(liquidity_added, provider)`            | `(token_a, token_b, amount_a, amount_b)` |
+/// | `liquidity_removed`| `(liquidity_removed, provider)`          | `(token_a, token_b, amount_a, amount_b)` |
+/// | `signal_registered`| `(signal_registered, provider)`          | `(signal_id, asset_pair, price)`      |
+/// | `trade_copied`     | `(trade_copied, user)`                   | `(token, amount)`                     |
+/// | `staked`           | `(staked, staker)`                       | `(amount, new_balance)`               |
+/// | `unstaked`         | `(unstaked, staker)`                     | `(amount, new_balance)`               |
+///
+/// The helpers below are the single source of truth for these topics so that
+/// every contract emits byte-identical events.
+pub mod event_topics {
+    use soroban_sdk::{symbol_short, Address, Env, Symbol};
+
+    /// Topic for a completed swap.
+    pub fn swap_executed(env: &Env, from: &Address, to: &Address) -> (Symbol, Address, Address) {
+        (symbol_short!("swap_exec"), from.clone(), to.clone())
+    }
+
+    /// Topic for a liquidity deposit.
+    pub fn liquidity_added(env: &Env, provider: &Address) -> (Symbol, Address) {
+        (symbol_short!("liq_added"), provider.clone())
+    }
+
+    /// Topic for a liquidity withdrawal.
+    pub fn liquidity_removed(env: &Env, provider: &Address) -> (Symbol, Address) {
+        (symbol_short!("liq_removed"), provider.clone())
+    }
+
+    /// Topic for a newly registered signal.
+    pub fn signal_registered(env: &Env, provider: &Address) -> (Symbol, Address) {
+        (symbol_short!("sig_reg"), provider.clone())
+    }
+
+    /// Topic for a copied trade.
+    pub fn trade_copied(env: &Env, user: &Address) -> (Symbol, Address) {
+        (symbol_short!("trade_copy"), user.clone())
+    }
+
+    /// Topic for a stake deposit.
+    pub fn staked(env: &Env, staker: &Address) -> (Symbol, Address) {
+        (symbol_short!("staked"), staker.clone())
+    }
+
+    /// Topic for a stake withdrawal.
+    pub fn unstaked(env: &Env, staker: &Address) -> (Symbol, Address) {
+        (symbol_short!("unstaked"), staker.clone())
+    }
+}
+
+/// Emits a `swap_executed` event with both addresses and both amounts.
+pub fn emit_swap_executed(
+    env: &Env,
+    from: &Address,
+    to: &Address,
+    token_in: &Address,
+    token_out: &Address,
+    amount_in: i128,
+    amount_out: i128,
+) {
+    env.events().publish(
+        event_topics::swap_executed(env, from, to),
+        (token_in.clone(), token_out.clone(), amount_in, amount_out),
+    );
+}
+
+/// Emits a `liquidity_added` event with the provider and both amounts.
+pub fn emit_liquidity_added(
+    env: &Env,
+    provider: &Address,
+    token_a: &Address,
+    token_b: &Address,
+    amount_a: i128,
+    amount_b: i128,
+) {
+    env.events().publish(
+        event_topics::liquidity_added(env, provider),
+        (token_a.clone(), token_b.clone(), amount_a, amount_b),
+    );
+}
+
+/// Emits a `liquidity_removed` event with the provider and both amounts.
+pub fn emit_liquidity_removed(
+    env: &Env,
+    provider: &Address,
+    token_a: &Address,
+    token_b: &Address,
+    amount_a: i128,
+    amount_b: i128,
+) {
+    env.events().publish(
+        event_topics::liquidity_removed(env, provider),
+        (token_a.clone(), token_b.clone(), amount_a, amount_b),
+    );
+}
+
+/// Emits a `signal_registered` event with the provider, signal id and price.
+pub fn emit_signal_registered(
+    env: &Env,
+    provider: &Address,
+    signal_id: u64,
+    asset_pair: &String,
+    price: i128,
+) {
+    env.events().publish(
+        event_topics::signal_registered(env, provider),
+        (signal_id, asset_pair.clone(), price),
+    );
+}
+
+/// Emits a `trade_copied` event with the user, token and amount.
+pub fn emit_trade_copied(env: &Env, user: &Address, token: &Address, amount: i128) {
+    env.events().publish(
+        event_topics::trade_copied(env, user),
+        (token.clone(), amount),
+    );
+}
+
+/// Emits a `staked` event with the staker, amount and resulting balance.
+pub fn emit_staked(env: &Env, staker: &Address, amount: i128, new_balance: i128) {
+    env.events().publish(
+        event_topics::staked(env, staker),
+        (amount, new_balance),
+    );
+}
+
+/// Emits an `unstaked` event with the staker, amount and resulting balance.
+pub fn emit_unstaked(env: &Env, staker: &Address, amount: i128, new_balance: i128) {
+    env.events().publish(
+        event_topics::unstaked(env, staker),
+        (amount, new_balance),
+    );
+}
+
 /// Emits an `add_liquidity` event for the given token pair and amounts.
 pub fn emit_add_liquidity(
     env: &Env,
@@ -729,7 +870,7 @@ pub fn emit_add_liquidity(
     amount_b: i128,
 ) {
     env.events().publish(
-        (symbol_short!("add_liquidity"), token_a.clone(), token_b.clone()),
+        (symbol_short!("liq_added"), token_a.clone(), token_b.clone()),
         (amount_a, amount_b),
     );
 }
