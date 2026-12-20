@@ -888,4 +888,288 @@ mod tests {
                 && topics.get(0) == Some(symbol_short!("remove_liquidity").into())
         }));
     }
+
+    // --- Math utilities (issue #1674) ---
+
+    /// Constant-product output amount: `(amount_in * reserve_out) / (reserve_in + amount_in)`.
+    fn get_amount_out(amount_in: i128, reserve_in: i128, reserve_out: i128) -> Option<i128> {
+        if amount_in <= 0 || reserve_in <= 0 || reserve_out <= 0 {
+            return None;
+        }
+        let numerator = amount_in.checked_mul(reserve_out)?;
+        let denominator = reserve_in.checked_add(amount_in)?;
+        numerator.checked_div(denominator)
+    }
+
+    /// Constant-product input amount: `(amount_out * reserve_in) / (reserve_out - amount_out)`.
+    fn get_amount_in(amount_out: i128, reserve_in: i128, reserve_out: i128) -> Option<i128> {
+        if amount_out <= 0 || reserve_in <= 0 || reserve_out <= 0 || amount_out >= reserve_out {
+            return None;
+        }
+        let numerator = amount_out.checked_mul(reserve_in)?;
+        let denominator = reserve_out.checked_sub(amount_out)?;
+        numerator.checked_div(denominator)
+    }
+
+    /// Integer square root (floor) of a non-negative `u128`.
+    fn sqrt(value: u128) -> Option<u128> {
+        if value == 0 {
+            return Some(0);
+        }
+        let mut x = value;
+        let mut y = (x + 1) / 2;
+        while y < x {
+            x = y;
+            y = (x + value / x) / 2;
+        }
+        Some(x)
+    }
+
+    /// Applies a basis-point rate to `amount`: `amount * bps / 10_000`.
+    fn apply_bps(amount: i128, bps: u32) -> Option<i128> {
+        if amount < 0 {
+            return None;
+        }
+        amount.checked_mul(bps as i128)?.checked_div(10_000)
+    }
+
+    #[test]
+    fn get_amount_out_happy_path() {
+        assert_eq!(get_amount_out(100, 1_000, 2_000), Some(181));
+        assert_eq!(get_amount_out(1, 1, 1), Some(0));
+    }
+
+    #[test]
+    fn get_amount_out_edge_cases() {
+        // Zero inputs are rejected.
+        assert_eq!(get_amount_out(0, 1_000, 2_000), None);
+        assert_eq!(get_amount_out(100, 0, 2_000), None);
+        assert_eq!(get_amount_out(100, 1_000, 0), None);
+        // Negative inputs are rejected.
+        assert_eq!(get_amount_out(-1, 1_000, 2_000), None);
+        // Maximum u128-scale values overflow the intermediate product.
+        assert_eq!(get_amount_out(i128::MAX, i128::MAX, i128::MAX), None);
+        // Division by zero cannot occur because reserve_in > 0 and amount_in > 0.
+        assert_eq!(get_amount_out(1, 1, i128::MAX), Some(i128::MAX / 2));
+    }
+
+    #[test]
+    fn get_amount_in_happy_path() {
+        assert_eq!(get_amount_in(181, 1_000, 2_000), Some(99));
+        assert_eq!(get_amount_in(1, 1, 2), Some(1));
+    }
+
+    #[test]
+    fn get_amount_in_edge_cases() {
+        assert_eq!(get_amount_in(0, 1_000, 2_000), None);
+        assert_eq!(get_amount_in(100, 0, 2_000), None);
+        assert_eq!(get_amount_in(100, 1_000, 0), None);
+        // amount_out >= reserve_out would divide by zero or go negative.
+        assert_eq!(get_amount_in(2_000, 1_000, 2_000), None);
+        assert_eq!(get_amount_in(2_001, 1_000, 2_000), None);
+        // Overflow of the intermediate product.
+        assert_eq!(get_amount_in(i128::MAX, i128::MAX, i128::MAX), None);
+    }
+
+    #[test]
+    fn sqrt_happy_path() {
+        assert_eq!(sqrt(0), Some(0));
+        assert_eq!(sqrt(1), Some(1));
+        assert_eq!(sqrt(4), Some(2));
+        assert_eq!(sqrt(15), Some(3));
+        assert_eq!(sqrt(16), Some(4));
+        assert_eq!(sqrt(1_000_000), Some(1_000));
+    }
+
+    #[test]
+    fn sqrt_edge_cases() {
+        // Maximum u128 value: floor(sqrt(u128::MAX)) == 2^64 - 1.
+        assert_eq!(sqrt(u128::MAX), Some(u64::MAX as u128));
+        assert_eq!(sqrt(u128::MAX - 1), Some(u64::MAX as u128));
+        assert_eq!(sqrt((u64::MAX as u128) * (u64::MAX as u128)), Some(u64::MAX as u128));
+    }
+
+    #[test]
+    fn apply_bps_happy_path() {
+        assert_eq!(apply_bps(10_000, 30), Some(30));
+        assert_eq!(apply_bps(1_000, 15_000), Some(1_500));
+        assert_eq!(apply_bps(0, 30), Some(0));
+    }
+
+    #[test]
+    fn apply_bps_edge_cases() {
+        // Zero bps yields zero.
+        assert_eq!(apply_bps(10_000, 0), Some(0));
+        // Negative amounts are rejected.
+        assert_eq!(apply_bps(-1, 30), None);
+        // Overflow of the intermediate product.
+        assert_eq!(apply_bps(i128::MAX, 10_000), None);
+        // Maximum bps on a large amount stays within range.
+        assert_eq!(apply_bps(i128::MAX / 10_000, 10_000), Some(i128::MAX / 10_000));
+    }
+
+    #[test]
+    fn flash_loan_fee_bps_defaults_and_updates() {
+        let env = Env::default();
+        assert_eq!(flash_loan_fee_bps(&env), DEFAULT_FLASH_LOAN_FEE_BPS);
+        set_flash_loan_fee_bps(&env, 25);
+        assert_eq!(flash_loan_fee_bps(&env), 25);
+        assert_eq!(flash_loan_fee(&env, 10_000), 25);
+        assert_eq!(flash_loan_fee(&env, 0), 0);
+    }
+
+    #[test]
+    fn oracle_tolerance_bounds() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+
+        assert_eq!(get_oracle_tolerance(&env), 0);
+        assert_eq!(set_oracle_tolerance(&env, &admin, 10_000), Ok(()));
+        assert_eq!(get_oracle_tolerance(&env), 10_000);
+        assert_eq!(
+            set_oracle_tolerance(&env, &admin, 10_001),
+            Err(OracleError::InvalidTolerance)
+        );
+    }
+
+    #[test]
+    fn error_variants_round_trip_through_xdr() {
+        let env = Env::default();
+
+        // Every error enum variant must survive an XDR round trip unchanged.
+        let swap_errors = [
+            SwapError::InvalidAmount,
+            SwapError::SlippageExceeded,
+            SwapError::PriceOutOfTolerance,
+        ];
+        for err in swap_errors {
+            let encoded = err.to_xdr(&env);
+            assert_eq!(SwapError::from_xdr(&env, &encoded).unwrap(), err);
+        }
+
+        let lock_errors = [
+            LockError::InvalidAmount,
+            LockError::InvalidUnlockLedger,
+            LockError::AlreadyLocked,
+            LockError::NotLocked,
+            LockError::StillLocked,
+        ];
+        for err in lock_errors {
+            let encoded = err.to_xdr(&env);
+            assert_eq!(LockError::from_xdr(&env, &encoded).unwrap(), err);
+        }
+
+        let oracle_errors = [
+            OracleError::OracleNotConfigured,
+            OracleError::Unauthorized,
+            OracleError::InvalidTolerance,
+            OracleError::InvalidPrice,
+        ];
+        for err in oracle_errors {
+            let encoded = err.to_xdr(&env);
+            assert_eq!(OracleError::from_xdr(&env, &encoded).unwrap(), err);
+        }
+
+        let contract_errors = [ContractError::Reentrant];
+        for err in contract_errors {
+            let encoded = err.to_xdr(&env);
+            assert_eq!(ContractError::from_xdr(&env, &encoded).unwrap(), err);
+        }
+
+        let flash_loan_errors = [FlashLoanError::InvalidAmount, FlashLoanError::NotRepaid];
+        for err in flash_loan_errors {
+            let encoded = err.to_xdr(&env);
+            assert_eq!(FlashLoanError::from_xdr(&env, &encoded).unwrap(), err);
+        }
+
+        let commit_errors = [
+            CommitRevealError::NoCommitment,
+            CommitRevealError::HashMismatch,
+            CommitRevealError::RevealTooEarly,
+            CommitRevealError::SwapFailed(SwapError::InvalidAmount),
+        ];
+        for err in commit_errors {
+            let encoded = err.to_xdr(&env);
+            assert_eq!(CommitRevealError::from_xdr(&env, &encoded).unwrap(), err);
+        }
+
+        let holdings_errors = [HoldingsPageError::InvalidPageSize];
+        for err in holdings_errors {
+            let encoded = err.to_xdr(&env);
+            assert_eq!(HoldingsPageError::from_xdr(&env, &encoded).unwrap(), err);
+        }
+    }
+
+    #[test]
+    fn error_variants_round_trip_through_xdr_2() {
+        let env = Env::default();
+        let swap_errors = [
+            SwapError::InvalidAmount,
+            SwapError::SlippageExceeded,
+            SwapError::PriceOutOfTolerance,
+        ];
+        for err in swap_errors {
+            let encoded = err.to_xdr(&env);
+            assert_eq!(SwapError::from_xdr(&env, &encoded).unwrap(), err);
+        }
+        let lock_errors = [
+            LockError::InvalidAmount,
+            LockError::InvalidUnlockLedger,
+            LockError::AlreadyLocked,
+            LockError::NotLocked,
+            LockError::StillLocked,
+        ];
+        for err in lock_errors {
+            let encoded = err.to_xdr(&env);
+            assert_eq!(LockError::from_xdr(&env, &encoded).unwrap(), err);
+        }
+        let oracle_errors = [
+            OracleError::OracleNotConfigured,
+            OracleError::Unauthorized,
+            OracleError::InvalidTolerance,
+            OracleError::InvalidPrice,
+        ];
+        for err in oracle_errors {
+            let encoded = err.to_xdr(&env);
+            assert_eq!(OracleError::from_xdr(&env, &encoded).unwrap(), err);
+        }
+        let contract_errors = [ContractError::Reentrant];
+        for err in contract_errors {
+            let encoded = err.to_xdr(&env);
+            assert_eq!(ContractError::from_xdr(&env, &encoded).unwrap(), err);
+        }
+        let flash_loan_errors = [FlashLoanError::InvalidAmount, FlashLoanError::NotRepaid];
+        for err in flash_loan_errors {
+            let encoded = err.to_xdr(&env);
+            assert_eq!(FlashLoanError::from_xdr(&env, &encoded).unwrap(), err);
+        }
+        let commit_errors = [
+            CommitRevealError::NoCommitment,
+            CommitRevealError::HashMismatch,
+            CommitRevealError::RevealTooEarly,
+            CommitRevealError::SwapFailed(SwapError::InvalidAmount),
+        ];
+        for err in commit_errors {
+            let encoded = err.to_xdr(&env);
+            assert_eq!(CommitRevealError::from_xdr(&env, &encoded).unwrap(), err);
+        }
+        let holdings_errors = [HoldingsPageError::InvalidPageSize];
+        for err in holdings_errors {
+            let encoded = err.to_xdr(&env);
+            assert_eq!(HoldingsPageError::from_xdr(&env, &encoded).unwrap(), err);
+        }
+    }
+
+    #[test]
+    fn bounded_page_size_handles_zero_and_cap() {
+        assert_eq!(bounded_page_size(0), None);
+        assert_eq!(bounded_page_size(1), Some(1));
+        assert_eq!(bounded_page_size(MAX_HOLDINGS_PAGE_SIZE), Some(MAX_HOLDINGS_PAGE_SIZE));
+        assert_eq!(
+            bounded_page_size(MAX_HOLDINGS_PAGE_SIZE + 1),
+            Some(MAX_HOLDINGS_PAGE_SIZE)
+        );
+        assert_eq!(bounded_page_size(u32::MAX), Some(MAX_HOLDINGS_PAGE_SIZE));
+    }
 }
