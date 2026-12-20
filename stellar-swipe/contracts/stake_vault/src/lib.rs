@@ -427,6 +427,8 @@ pub enum StakeVaultError {
     NoStake = 3,
     /// Stake is still within its lock period and cannot be unstaked yet.
     StakeLocked = 4,
+    /// Issue #1663: alias of `StakeLocked` used by the `unstake` entrypoint.
+    StillLocked = 4,
     /// Re-entrant call into a state-mutating function was detected and rejected.
     ReentrancyDetected = 5,
     /// Provider stake is below minimum and grace period has expired.

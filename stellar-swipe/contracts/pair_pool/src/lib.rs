@@ -1225,6 +1225,12 @@ impl PairPool {
         Ok(out)
     }
 
+    /// Swap `amount_in` of `token_in` for the other pool token.
+    ///
+    /// `min_out` is the slippage tolerance: the minimum acceptable output
+    /// amount. If the computed output falls below `min_out` the swap reverts
+    /// with `Error::SlippageExceeded`, protecting the caller from front-running
+    /// and price movement between quote and execution.
     pub fn swap(
         env: Env,
         user: Address,
@@ -1272,6 +1278,10 @@ impl PairPool {
     ///
     /// Only the filled input is pulled from `user`; the remainder is reported
     /// as `amount_refunded` instead of reverting the whole swap.
+    ///
+    /// `min_out` is the slippage tolerance: the minimum acceptable output
+    /// amount. If the filled output falls below `min_out` the swap reverts
+    /// with `Error::SlippageExceeded`.
     pub fn swap_with_partial_fill(
         env: Env,
         user: Address,

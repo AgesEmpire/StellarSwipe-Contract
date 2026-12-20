@@ -1030,6 +1030,112 @@ impl AutoTradeContract {
         Ok(TradeResult { trade })
     }
 
+    /// # Summary
+    /// Copy-trade execution (Issue #1662): mirror a registered signal using the
+    /// follower's own funds and the follower's own slippage tolerance.
+    ///
+    /// The signal is read from the registry, validated as active and unexpired,
+    /// and the mirrored swap is executed with `min_out` as the follower's
+    /// independent minimum-output floor (never the original trader's parameters).
+    ///
+    /// # Parameters
+    /// - `trader`: Address of the original signal trader (must authorize).
+    /// - `signal_id`: ID of the registered signal to mirror.
+    /// - `follower_amount`: Amount of the signal's base asset the follower commits.
+    /// - `min_out`: Follower's minimum acceptable output (slippage tolerance).
+    ///
+    /// # Errors
+    /// - [`AutoTradeError::InvalidAmount`] — `follower_amount <= 0` or `min_out <= 0`.
+    /// - [`AutoTradeError::SignalNotFound`] — `signal_id` does not exist.
+    /// - [`AutoTradeError::SignalExpired`] — signal expiry has passed.
+    /// - [`AutoTradeError::SignalInactive`] — signal is not `Active`.
+    /// - [`AutoTradeError::InsufficientBalance`] — follower cannot fund the trade.
+    /// - [`AutoTradeError::SlippageExceeded`] — fill below the follower's `min_out`.
+    pub fn copy_trade(
+        env: Env,
+        trader: Address,
+        signal_id: u64,
+        follower_amount: i128,
+        min_out: i128,
+    ) -> Result<TradeResult, AutoTradeError> {
+        if follower_amount <= 0 || min_out <= 0 {
+            return Err(AutoTradeError::InvalidAmount);
+        }
+
+        trader.require_auth();
+
+        let signal = storage::get_signal(&env, signal_id).ok_or(AutoTradeError::SignalNotFound)?;
+
+        if env.ledger().timestamp() > signal.expiry {
+            return Err(AutoTradeError::SignalExpired);
+        }
+
+        if storage::get_signal_status(&env, signal_id) != storage::SignalStatus::Active {
+            return Err(AutoTradeError::SignalInactive);
+        }
+
+        amm_bridge::validate_signal_pair(&env, signal_id)?;
+
+        if !sdex::has_sufficient_balance(&env, &trader, &signal.base_asset, follower_amount) {
+            return Err(AutoTradeError::InsufficientBalance);
+        }
+
+        // Follower's own slippage tolerance: `min_out` is enforced independently
+        // of the original trader's parameters.
+        let execution = amm_bridge::execute_swap_with_fallback(
+            &env,
+            &trader,
+            &signal,
+            follower_amount,
+            min_out,
+        )?;
+
+        if execution.executed_amount < min_out {
+            return Err(AutoTradeError::SlippageExceeded);
+        }
+
+        let status = if execution.executed_amount == 0 {
+            TradeStatus::Failed
+        } else if execution.executed_amount < follower_amount {
+            TradeStatus::PartiallyFilled
+        } else {
+            TradeStatus::Filled
+        };
+
+        let trade = Trade {
+            signal_id,
+            user: trader.clone(),
+            requested_amount: follower_amount,
+            executed_amount: execution.executed_amount,
+            executed_price: execution.executed_price,
+            timestamp: env.ledger().timestamp(),
+            status,
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Trades(trader.clone(), signal_id), &trade);
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (
+                Symbol::new(&env, "copy_trade_executed"),
+                trader.clone(),
+                signal_id,
+            ),
+            (
+                trader,
+                signal.provider.clone(),
+                signal_id,
+                follower_amount,
+                execution.executed_amount,
+                min_out,
+            ),
+        );
+
+        Ok(TradeResult { trade })
+    }
+
     // ── Position Management (Issues #191, #192, #193) ────────────────────────
 
     /// Open a new tracked position. Returns a unique trade_id (BytesN<32>).
