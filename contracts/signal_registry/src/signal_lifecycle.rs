@@ -43,6 +43,9 @@ const CASE_KEY: &str = "mod_case";
 const APPEAL_KEY: &str = "appeal";
 const REVIEWER_KEY: &str = "appeal_reviewer";
 const DECAY_CHECKPOINT_KEY: &str = "decay_ckpt";
+/// Issue #1661: storage key prefix for trade signals keyed by
+/// `(TRADE_SIGNAL_KEY, trader, signal_id)`.
+const TRADE_SIGNAL_KEY: &str = "trade_signal";
 
 /// Mutable head of a signal; points at its current revision.
 #[contracttype]
@@ -117,6 +120,22 @@ pub struct AppealResolvedEvent {
     pub final_reason: String,
     pub resolver: Option<Address>,
     pub timed_out: bool,
+}
+
+/// A trade signal registered by a trader (issue #1661).
+///
+/// Signals are keyed by `(trader, signal_id)` so two traders may use the same
+/// `signal_id` without colliding. `expiry` is a ledger timestamp; a signal is
+/// expired once `now >= expiry`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TradeSignal {
+    pub trader: Address,
+    pub signal_id: u64,
+    pub token_in: Address,
+    pub token_out: Address,
+    pub amount: i128,
+    pub expiry: u64,
 }
 
 /// Persisted progress of bounded reputation decay for one provider.
@@ -244,6 +263,75 @@ impl SignalRegistry {
 
     pub fn get_signal(env: Env, signal_id: u64) -> Option<SignalHead> {
         env.storage().persistent().get(&(SIGNAL_KEY, signal_id))
+    }
+
+    // ---------------------------------------------------------------------
+    // Trade signals (issue #1661)
+    // ---------------------------------------------------------------------
+
+    /// Register a trade signal keyed by the caller and `signal_id`.
+    ///
+    /// Rejects sentinel addresses, non-positive amounts, and signals whose
+    /// `expiry` is not in the future. Re-registering an existing
+    /// `(trader, signal_id)` pair overwrites the stored signal.
+    pub fn register_signal(
+        env: Env,
+        trader: Address,
+        signal_id: u64,
+        token_in: Address,
+        token_out: Address,
+        amount: i128,
+        expiry: u64,
+    ) -> Result<(), SignalError> {
+        Self::require_valid_address(&env, &trader)?;
+        Self::require_valid_address(&env, &token_in)?;
+        Self::require_valid_address(&env, &token_out)?;
+        trader.require_auth();
+        if amount <= 0 {
+            return Err(SignalError::InvalidReputationUpdate);
+        }
+        if expiry <= env.ledger().timestamp() {
+            return Err(SignalError::AppealExpired);
+        }
+        let signal = TradeSignal {
+            trader: trader.clone(),
+            signal_id,
+            token_in,
+            token_out,
+            amount,
+            expiry,
+        };
+        env.storage()
+            .persistent()
+            .set(&(TRADE_SIGNAL_KEY, trader, signal_id), &signal);
+        Ok(())
+    }
+
+    /// Remove a trade signal. Only the original registrant may deregister it.
+    pub fn deregister_signal(
+        env: Env,
+        trader: Address,
+        signal_id: u64,
+    ) -> Result<(), SignalError> {
+        trader.require_auth();
+        let key = (TRADE_SIGNAL_KEY, trader.clone(), signal_id);
+        let signal: TradeSignal = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(SignalError::SignalNotFound)?;
+        if signal.trader != trader {
+            return Err(SignalError::Unauthorized);
+        }
+        env.storage().persistent().remove(&key);
+        Ok(())
+    }
+
+    /// Read-only lookup of a trade signal registered by `trader`.
+    pub fn get_trade_signal(env: Env, trader: Address, signal_id: u64) -> Option<TradeSignal> {
+        env.storage()
+            .persistent()
+            .get(&(TRADE_SIGNAL_KEY, trader, signal_id))
     }
 
     /// Label of the signal's category, retained even after tombstoning.
@@ -704,6 +792,75 @@ mod test {
         );
         client.create_category(&2, &s(&env, "crypto"));
         client.create_signal(&provider, &2, &s(&env, "new"));
+    }
+
+    #[test]
+    fn register_and_read_trade_signal() {
+        let env = Env::default();
+        let (client, _) = setup(&env);
+        let trader = Address::generate(&env);
+        let token_in = Address::generate(&env);
+        let token_out = Address::generate(&env);
+        env.ledger().with_mut(|l| l.timestamp = 1_000);
+
+        client.register_signal(&trader, &7, &token_in, &token_out, &500, &2_000);
+        let stored = client.get_trade_signal(&trader, &7).unwrap();
+        assert_eq!(stored.trader, trader);
+        assert_eq!(stored.signal_id, 7);
+        assert_eq!(stored.token_in, token_in);
+        assert_eq!(stored.token_out, token_out);
+        assert_eq!(stored.amount, 500);
+        assert_eq!(stored.expiry, 2_000);
+        // Signals are keyed by trader, so another trader's id 7 is absent.
+        assert!(client.get_trade_signal(&Address::generate(&env), &7).is_none());
+    }
+
+    #[test]
+    fn deregister_signal_removes_only_own_signal() {
+        let env = Env::default();
+        let (client, _) = setup(&env);
+        let trader = Address::generate(&env);
+        let other = Address::generate(&env);
+        let token_in = Address::generate(&env);
+        let token_out = Address::generate(&env);
+        env.ledger().with_mut(|l| l.timestamp = 1_000);
+
+        client.register_signal(&trader, &1, &token_in, &token_out, &10, &2_000);
+        // Unauthorized: another address cannot deregister the signal.
+        assert_eq!(
+            client.try_deregister_signal(&other, &1),
+            Err(Ok(SignalError::SignalNotFound))
+        );
+        assert!(client.get_trade_signal(&trader, &1).is_some());
+
+        client.deregister_signal(&trader, &1);
+        assert!(client.get_trade_signal(&trader, &1).is_none());
+        assert_eq!(
+            client.try_deregister_signal(&trader, &1),
+            Err(Ok(SignalError::SignalNotFound))
+        );
+    }
+
+    #[test]
+    fn expired_signal_is_rejected_at_registration() {
+        let env = Env::default();
+        let (client, _) = setup(&env);
+        let trader = Address::generate(&env);
+        let token_in = Address::generate(&env);
+        let token_out = Address::generate(&env);
+        env.ledger().with_mut(|l| l.timestamp = 5_000);
+
+        assert_eq!(
+            client.try_register_signal(&trader, &1, &token_in, &token_out, &10, &5_000),
+            Err(Ok(SignalError::AppealExpired))
+        );
+        assert_eq!(
+            client.try_register_signal(&trader, &1, &token_in, &token_out, &10, &4_999),
+            Err(Ok(SignalError::AppealExpired))
+        );
+        assert!(client.get_trade_signal(&trader, &1).is_none());
+        client.register_signal(&trader, &1, &token_in, &token_out, &10, &5_001);
+        assert!(client.get_trade_signal(&trader, &1).is_some());
     }
 
     #[test]
