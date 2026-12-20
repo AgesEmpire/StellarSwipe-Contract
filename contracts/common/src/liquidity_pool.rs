@@ -201,6 +201,215 @@ pub enum ContractError {
 /// Default swap fee in basis points (0.30%).
 pub const DEFAULT_FEE_BPS: u32 = 30;
 
+/// Persistent storage key holding the configurable swap fee in basis points.
+const FEE_BPS_KEY: &str = "fee_bps";
+
+/// Persistent storage key holding the protocol fee share in basis points.
+const PROTOCOL_FEE_BPS_KEY: &str = "protocol_fee_bps";
+
+/// Persistent storage key holding the treasury address for protocol fees.
+const TREASURY_KEY: &str = "treasury";
+
+/// Persistent storage key holding accumulated protocol fees per token.
+const PROTOCOL_FEES_KEY: &str = "protocol_fees";
+
+/// Persistent storage key holding accumulated LP fee reserves per token.
+const LP_FEE_RESERVES_KEY: &str = "lp_fee_reserves";
+
+/// Denominator for basis-point math (100% = 10_000 bps).
+pub const BPS_DENOMINATOR: u32 = 10_000;
+
+/// Error returned by fee configuration and collection helpers (issue #1659).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeeConfigError {
+    /// The configured fee exceeds the maximum allowed (10_000 bps).
+    InvalidFeeBps,
+    /// The treasury address has not been configured.
+    TreasuryNotConfigured,
+    /// The fee computation overflowed.
+    Overflow,
+}
+
+/// Storage-agnostic fee configuration and lazy fee accrual helpers (issue #1659).
+///
+/// Swap fees are accumulated in pool reserves rather than a separate bucket:
+/// the fee is added to the reserve of the token being paid in, so LP
+/// withdrawals automatically include each LP's proportional share of accrued
+/// fees. A configurable protocol share is tracked separately and swept to the
+/// treasury via [`FeeConfig::collect_fees`].
+pub struct FeeConfig;
+
+impl FeeConfig {
+    /// Store the swap fee in basis points at initialization.
+    pub fn set_fee_bps(env: &Env, fee_bps: u32) -> Result<(), FeeConfigError> {
+        if fee_bps > BPS_DENOMINATOR {
+            return Err(FeeConfigError::InvalidFeeBps);
+        }
+        env.storage().persistent().set(&FEE_BPS_KEY, &fee_bps);
+        Ok(())
+    }
+
+    /// Read the configured swap fee in basis points (defaults to [`DEFAULT_FEE_BPS`]).
+    pub fn fee_bps(env: &Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&FEE_BPS_KEY)
+            .unwrap_or(DEFAULT_FEE_BPS)
+    }
+
+    /// Store the protocol share of collected fees in basis points.
+    pub fn set_protocol_fee_bps(env: &Env, protocol_fee_bps: u32) -> Result<(), FeeConfigError> {
+        if protocol_fee_bps > BPS_DENOMINATOR {
+            return Err(FeeConfigError::InvalidFeeBps);
+        }
+        env.storage()
+            .persistent()
+            .set(&PROTOCOL_FEE_BPS_KEY, &protocol_fee_bps);
+        Ok(())
+    }
+
+    /// Read the protocol share of collected fees in basis points.
+    pub fn protocol_fee_bps(env: &Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&PROTOCOL_FEE_BPS_KEY)
+            .unwrap_or(0)
+    }
+
+    /// Store the treasury address that receives swept protocol fees.
+    pub fn set_treasury(env: &Env, treasury: &Address) {
+        env.storage().persistent().set(&TREASURY_KEY, treasury);
+    }
+
+    /// Read the configured treasury address, if any.
+    pub fn treasury(env: &Env) -> Option<Address> {
+        env.storage().persistent().get(&TREASURY_KEY)
+    }
+
+    /// Compute the swap fee for `amount_in` using the configured fee basis points.
+    #[warn(clippy::arithmetic_side_effects)]
+    pub fn compute_swap_fee(env: &Env, amount_in: i128) -> Result<i128, FeeConfigError> {
+        if amount_in <= 0 {
+            return Ok(0);
+        }
+        let fee_bps = Self::fee_bps(env) as i128;
+        let product = amount_in
+            .checked_mul(fee_bps)
+            .ok_or(FeeConfigError::Overflow)?;
+        Ok(product / (BPS_DENOMINATOR as i128))
+    }
+
+    /// Accrue a swap fee into pool reserves and split out the protocol share.
+    ///
+    /// The full fee stays in the pool reserve (so LPs earn it proportionally on
+    /// withdrawal); the protocol portion is tracked in a separate accumulator
+    /// that [`FeeConfig::collect_fees`] sweeps to the treasury.
+    #[warn(clippy::arithmetic_side_effects)]
+    pub fn accrue_swap_fee(
+        env: &Env,
+        token: &Address,
+        fee_amount: i128,
+    ) -> Result<(), FeeConfigError> {
+        if fee_amount <= 0 {
+            return Ok(());
+        }
+        let protocol_bps = Self::protocol_fee_bps(env) as i128;
+        let protocol_share = fee_amount
+            .checked_mul(protocol_bps)
+            .ok_or(FeeConfigError::Overflow)?
+            / (BPS_DENOMINATOR as i128);
+
+        let lp_share = fee_amount
+            .checked_sub(protocol_share)
+            .ok_or(FeeConfigError::Overflow)?;
+
+        let prev_lp: i128 = env
+            .storage()
+            .persistent()
+            .get(&(LP_FEE_RESERVES_KEY, token.clone()))
+            .unwrap_or(0);
+        let next_lp = prev_lp
+            .checked_add(lp_share)
+            .ok_or(FeeConfigError::Overflow)?;
+        env.storage()
+            .persistent()
+            .set(&(LP_FEE_RESERVES_KEY, token.clone()), &next_lp);
+
+        let prev_protocol: i128 = env
+            .storage()
+            .persistent()
+            .get(&(PROTOCOL_FEES_KEY, token.clone()))
+            .unwrap_or(0);
+        let next_protocol = prev_protocol
+            .checked_add(protocol_share)
+            .ok_or(FeeConfigError::Overflow)?;
+        env.storage()
+            .persistent()
+            .set(&(PROTOCOL_FEES_KEY, token.clone()), &next_protocol);
+
+        Ok(())
+    }
+
+    /// Accumulated LP fee reserve for `token`.
+    pub fn lp_fee_reserve(env: &Env, token: &Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&(LP_FEE_RESERVES_KEY, token.clone()))
+            .unwrap_or(0)
+    }
+
+    /// Accumulated protocol fees pending sweep for `token`.
+    pub fn pending_protocol_fees(env: &Env, token: &Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&(PROTOCOL_FEES_KEY, token.clone()))
+            .unwrap_or(0)
+    }
+
+    /// Compute an LP's proportional share of accrued fees for `token`.
+    ///
+    /// `lp_shares` is the LP's share balance and `total_shares` the total LP
+    /// supply. Returns zero when either is non-positive.
+    #[warn(clippy::arithmetic_side_effects)]
+    pub fn lp_fee_share(
+        env: &Env,
+        token: &Address,
+        lp_shares: i128,
+        total_shares: i128,
+    ) -> Result<i128, FeeConfigError> {
+        if lp_shares <= 0 || total_shares <= 0 {
+            return Ok(0);
+        }
+        let reserve = Self::lp_fee_reserve(env, token);
+        if reserve <= 0 {
+            return Ok(0);
+        }
+        let product = reserve
+            .checked_mul(lp_shares)
+            .ok_or(FeeConfigError::Overflow)?;
+        Ok(product / total_shares)
+    }
+
+    /// Sweep accumulated protocol fees for `token` to the configured treasury.
+    ///
+    /// Returns the amount swept. Requires a treasury to be configured.
+    #[warn(clippy::arithmetic_side_effects)]
+    pub fn collect_fees(env: &Env, token: &Address) -> Result<i128, FeeConfigError> {
+        let treasury = Self::treasury(env).ok_or(FeeConfigError::TreasuryNotConfigured)?;
+        let pending = Self::pending_protocol_fees(env, token);
+        if pending <= 0 {
+            return Ok(0);
+        }
+        env.storage()
+            .persistent()
+            .set(&(PROTOCOL_FEES_KEY, token.clone()), &0i128);
+        let client = soroban_sdk::token::TokenClient::new(env, token);
+        client.transfer(&env.current_contract_address(), &treasury, &pending);
+        Ok(pending)
+    }
+}
+
 /// Boost multiplier applied to reward accrual for locked positions, expressed
 /// in basis points (2x = 20_000 bps).
 pub const LOCK_BOOST_BPS: u32 = 20_000;
