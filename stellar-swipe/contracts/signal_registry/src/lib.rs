@@ -223,6 +223,20 @@ pub enum StorageKey {
     ExpiryCleanupCursor,
     /// Last signal id examined by `archive_old_signals` (issue #1219).
     ArchiveCursor,
+    /// Per-trader reputation stats (issue #1672).
+    TraderStats(Address),
+    /// Admin-configured minimum reputation score required to register a signal
+    /// (issue #1672). 0 (default) disables the gate.
+    MinReputationScore,
+}
+
+/// On-chain trader reputation counters (issue #1672).
+#[contracttype]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TraderStats {
+    pub total_signals: u32,
+    pub profitable_signals: u32,
+    pub total_volume: i128,
 }
 
 #[contracttype]
@@ -427,6 +441,37 @@ impl SignalRegistry {
             .instance()
             .set(&StorageKey::SubmissionCooldown, &cooldown_secs);
         Ok(())
+    }
+
+    /// Admin: set the minimum reputation score a provider must hold before
+    /// registering a signal (issue #1672). A value of 0 disables the gate.
+    pub fn set_min_reputation_score(
+        env: Env,
+        caller: Address,
+        min_score: u32,
+    ) -> Result<(), AdminError> {
+        admin::require_config_admin(&env, &caller)?;
+        caller.require_auth();
+        env.storage()
+            .instance()
+            .set(&StorageKey::MinReputationScore, &min_score);
+        Ok(())
+    }
+
+    /// Returns the configured minimum reputation score (0 = gate disabled).
+    pub fn get_min_reputation_score(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&StorageKey::MinReputationScore)
+            .unwrap_or(0u32)
+    }
+
+    /// Read-only trader reputation stats for `trader` (issue #1672).
+    pub fn get_trader_stats(env: Env, trader: Address) -> TraderStats {
+        env.storage()
+            .instance()
+            .get(&StorageKey::TraderStats(trader))
+            .unwrap_or_default()
     }
 
     /// Returns the current submission cooldown in seconds (0 = disabled).
@@ -1492,6 +1537,25 @@ impl SignalRegistry {
                 let daily_count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0u32);
                 if daily_count >= daily_limit {
                     return Err(AdminError::SignalLimitExceeded);
+                }
+            }
+        }
+
+        // Issue #1672: minimum reputation score gate for signal registration.
+        {
+            let min_score: u32 = env
+                .storage()
+                .instance()
+                .get(&StorageKey::MinReputationScore)
+                .unwrap_or(0u32);
+            if min_score > 0 {
+                let score: u32 = env
+                    .storage()
+                    .instance()
+                    .get(&StorageKey::ProviderReputationScore(provider.clone()))
+                    .unwrap_or(50);
+                if score < min_score {
+                    return Err(AdminError::ReputationBelowMinimum);
                 }
             }
         }
