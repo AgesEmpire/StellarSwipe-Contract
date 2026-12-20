@@ -37,6 +37,10 @@ pub enum AdminStorageKey {
     // Issue #992: asset registry contract used to validate asset pairs before
     // any offer or token operation is attempted.
     AssetRegistry,
+    /// TWAP window (seconds) for the copy-trade deviation check (issue #1667).
+    TwapWindowSecs,
+    /// Max deviation from TWAP in bps for the copy-trade check (issue #1667).
+    MaxTwapDeviationBps,
 }
 
 pub fn init_admin(env: &Env, admin: Address) {

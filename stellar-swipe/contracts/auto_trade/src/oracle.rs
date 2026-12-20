@@ -206,6 +206,100 @@ pub fn check_oracle_circuit_breaker(env: &Env, asset_pair: u32) -> Result<(), Au
     }
 }
 
+// ── TWAP deviation sanity check (issue #1667) ─────────────────────────────────
+
+/// Default TWAP window (seconds) used for the copy-trade deviation check.
+pub const DEFAULT_TWAP_WINDOW_SECS: u64 = 300;
+/// Default maximum deviation from TWAP, in basis points (5%).
+pub const DEFAULT_MAX_TWAP_DEVIATION_BPS: u32 = 500;
+/// Basis-point denominator.
+const BPS_DENOMINATOR: i128 = 10_000;
+
+/// Minimal client for the pool TWAP oracle (`get_twap(window_seconds)`).
+#[soroban_sdk::contractclient(name = "TwapOracleClient")]
+pub trait TwapOracle {
+    fn get_twap(env: Env, window_seconds: u64) -> i128;
+}
+
+/// Configured TWAP window (seconds) for the deviation sanity check.
+pub fn get_twap_window(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&AdminStorageKey::TwapWindowSecs)
+        .unwrap_or(DEFAULT_TWAP_WINDOW_SECS)
+}
+
+/// Admin: set the TWAP window (seconds) used by the deviation check.
+pub fn set_twap_window(env: &Env, caller: &Address, window_secs: u64) -> Result<(), AutoTradeError> {
+    require_admin(env, caller)?;
+    if window_secs == 0 {
+        return Err(AutoTradeError::InvalidAmount);
+    }
+    env.storage()
+        .instance()
+        .set(&AdminStorageKey::TwapWindowSecs, &window_secs);
+    Ok(())
+}
+
+/// Configured maximum deviation from TWAP, in basis points.
+pub fn get_max_twap_deviation_bps(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&AdminStorageKey::MaxTwapDeviationBps)
+        .unwrap_or(DEFAULT_MAX_TWAP_DEVIATION_BPS)
+}
+
+/// Admin: set the maximum deviation from TWAP, in basis points.
+pub fn set_max_twap_deviation_bps(
+    env: &Env,
+    caller: &Address,
+    bps: u32,
+) -> Result<(), AutoTradeError> {
+    require_admin(env, caller)?;
+    if bps > BPS_DENOMINATOR as u32 {
+        return Err(AutoTradeError::InvalidSlippageSetting);
+    }
+    env.storage()
+        .instance()
+        .set(&AdminStorageKey::MaxTwapDeviationBps, &bps);
+    Ok(())
+}
+
+/// Fetch the TWAP from the configured oracle contract, if one is set.
+pub fn get_twap(env: &Env) -> Option<i128> {
+    let address = get_oracle_address(env)?;
+    let client = TwapOracleClient::new(env, &address);
+    let twap = client.try_get_twap(&get_twap_window(env)).ok()?.ok()?;
+    if twap <= 0 {
+        return None;
+    }
+    Some(twap)
+}
+
+/// Reject a trade whose price deviates from TWAP by more than the configured
+/// threshold. No-op when no oracle/TWAP is available.
+pub fn check_twap_deviation(env: &Env, price: i128) -> Result<(), AutoTradeError> {
+    let Some(twap) = get_twap(env) else {
+        return Ok(());
+    };
+    if price <= 0 {
+        return Err(AutoTradeError::InvalidAmount);
+    }
+    let diff = if price >= twap { price - twap } else { twap - price };
+    let max_diff = twap
+        .checked_mul(i128::from(get_max_twap_deviation_bps(env)))
+        .ok_or(AutoTradeError::InvalidAmount)?
+        / BPS_DENOMINATOR;
+    if diff > max_diff {
+        env.events().publish(
+            (Symbol::new(env, "twap_deviation_rejected"),),
+            (price, twap),
+        );
+        return Err(AutoTradeError::SlippageExceeded);
+    }
+    Ok(())
+}
+
 /// Target decimal precision for every price used in settlement math
 /// (signal.price, risk thresholds, conditional-order trigger prices, …).
 /// Matches `multi_asset::STELLAR_DECIMALS` — Stellar assets are always

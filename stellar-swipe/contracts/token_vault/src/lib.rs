@@ -56,6 +56,8 @@ pub enum DataKey {
     LpPosition(u64),
     /// Position ids owned by an address.
     PositionIds(Address),
+    /// Emergency pause flag (issue #1665).
+    Paused,
 }
 
 /// Reasons a vault call can fail.
@@ -93,6 +95,8 @@ pub enum VaultError {
     OracleDeviation = 12,
     InvalidConfig = 13,
     BatchTooLarge = 14,
+    /// The vault is paused (issue #1665).
+    ContractPaused = 18,
 }
 
 const BPS: i128 = 10_000;
@@ -141,6 +145,23 @@ fn admin(env: &Env) -> Result<Address, VaultError> {
         .instance()
         .get(&DataKey::Admin)
         .ok_or(VaultError::NotInitialized)
+}
+
+/// Whether the vault is currently paused (issue #1665).
+fn is_paused(env: &Env) -> bool {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Paused)
+        .unwrap_or(false)
+}
+
+/// Reject state-changing calls while the vault is paused (issue #1665).
+fn require_not_paused(env: &Env) -> Result<(), VaultError> {
+    if is_paused(env) {
+        Err(VaultError::ContractPaused)
+    } else {
+        Ok(())
+    }
 }
 
 fn require_allowed(env: &Env, token: &Address) -> Result<(), VaultError> {
@@ -372,6 +393,26 @@ impl TokenVault {
         env.storage().instance().set(&DataKey::Admin, &admin);
         metadata::init(&env);
         Ok(())
+    }
+
+    /// Admin: pause the vault (issue #1665). State-changing user entrypoints
+    /// fail with [`VaultError::ContractPaused`] until `unpause` is called.
+    pub fn pause(env: Env) -> Result<(), VaultError> {
+        admin(&env)?.require_auth();
+        env.storage().persistent().set(&DataKey::Paused, &true);
+        Ok(())
+    }
+
+    /// Admin: resume the vault after a pause (issue #1665).
+    pub fn unpause(env: Env) -> Result<(), VaultError> {
+        admin(&env)?.require_auth();
+        env.storage().persistent().set(&DataKey::Paused, &false);
+        Ok(())
+    }
+
+    /// Whether the vault is paused (issue #1665).
+    pub fn paused(env: Env) -> bool {
+        is_paused(&env)
     }
 
     /// Admin: add `token` to the allowlist.

@@ -537,6 +537,36 @@ impl AutoTradeContract {
         oracle::get_oracle_address(&env)
     }
 
+    /// Admin: set the TWAP window (seconds) used by the copy-trade deviation
+    /// sanity check (issue #1667).
+    pub fn set_twap_window(
+        env: Env,
+        caller: Address,
+        window_secs: u64,
+    ) -> Result<(), AutoTradeError> {
+        oracle::set_twap_window(&env, &caller, window_secs)
+    }
+
+    /// The configured TWAP window (seconds).
+    pub fn get_twap_window(env: Env) -> u64 {
+        oracle::get_twap_window(&env)
+    }
+
+    /// Admin: set the maximum deviation from TWAP, in basis points, allowed by
+    /// the copy-trade sanity check (issue #1667).
+    pub fn set_max_twap_deviation_bps(
+        env: Env,
+        caller: Address,
+        bps: u32,
+    ) -> Result<(), AutoTradeError> {
+        oracle::set_max_twap_deviation_bps(&env, &caller, bps)
+    }
+
+    /// The configured maximum deviation from TWAP, in basis points.
+    pub fn get_max_twap_deviation_bps(env: Env) -> u32 {
+        oracle::get_max_twap_deviation_bps(&env)
+    }
+
     // ── Issue #992: asset-pair validation configuration ──────────────────────
 
     /// Set the asset registry contract used to validate asset pairs before any
@@ -876,6 +906,10 @@ impl AutoTradeContract {
         let oracle_price: Option<i128> = oracle::get_oracle_price(&env, signal.base_asset)
             .ok()
             .and_then(|op| oracle::oracle_price_to_i128(&op).ok());
+
+        // Issue #1667: reject trades deviating more than the configured
+        // threshold from the pool TWAP (no-op when no TWAP is available).
+        oracle::check_twap_deviation(&env, signal.price)?;
 
         // Perform risk checks
         let stop_loss_triggered = risk::validate_trade(
