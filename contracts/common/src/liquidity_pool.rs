@@ -278,6 +278,112 @@ impl LpTokenMetadata {
     }
 }
 
+/// Storage key for the pool's LP token total supply (issue #1658).
+const LP_TOTAL_SUPPLY_KEY: &str = "lp_total_supply";
+
+/// Read the LP token total supply tracked in contract storage (issue #1658).
+pub fn lp_total_supply(env: &Env) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&LP_TOTAL_SUPPLY_KEY)
+        .unwrap_or(0)
+}
+
+/// Persist the LP token total supply in contract storage (issue #1658).
+pub fn set_lp_total_supply(env: &Env, supply: i128) {
+    env.storage().persistent().set(&LP_TOTAL_SUPPLY_KEY, &supply);
+}
+
+/// Integer square root used for the geometric-mean first deposit (issue #1658).
+fn isqrt(n: i128) -> i128 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = n;
+    let mut y = n / 2 + 1;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+/// Compute LP shares to mint for a deposit (issue #1658).
+///
+/// The first deposit (zero total supply) uses the geometric mean
+/// `sqrt(amount_a * amount_b)`. Subsequent deposits mint proportional to the
+/// smaller of the two reserve ratios.
+pub fn compute_lp_shares(
+    reserve_a: i128,
+    reserve_b: i128,
+    total_supply: i128,
+    amount_a: i128,
+    amount_b: i128,
+) -> Result<i128, DepositError> {
+    if amount_a <= 0 || amount_b <= 0 {
+        return Err(DepositError::InvalidAmount);
+    }
+    if total_supply == 0 || reserve_a == 0 || reserve_b == 0 {
+        let product = amount_a
+            .checked_mul(amount_b)
+            .ok_or(DepositError::Overflow)?;
+        let shares = isqrt(product);
+        if shares <= 0 {
+            return Err(DepositError::ZeroLiquidityMinted);
+        }
+        return Ok(shares);
+    }
+    let shares_a = amount_a
+        .checked_mul(total_supply)
+        .ok_or(DepositError::Overflow)?
+        .checked_div(reserve_a)
+        .ok_or(DepositError::Overflow)?;
+    let shares_b = amount_b
+        .checked_mul(total_supply)
+        .ok_or(DepositError::Overflow)?
+        .checked_div(reserve_b)
+        .ok_or(DepositError::Overflow)?;
+    let shares = if shares_a < shares_b {
+        shares_a
+    } else {
+        shares_b
+    };
+    if shares <= 0 {
+        return Err(DepositError::ZeroLiquidityMinted);
+    }
+    Ok(shares)
+}
+
+/// Compute the proportional reserves returned for burning `lp_amount` shares
+/// (issue #1658).
+pub fn compute_withdraw_amounts(
+    reserve_a: i128,
+    reserve_b: i128,
+    total_supply: i128,
+    lp_amount: i128,
+) -> Result<(i128, i128), WithdrawError> {
+    if lp_amount <= 0 {
+        return Err(WithdrawError::InvalidAmount);
+    }
+    if total_supply <= 0 {
+        return Err(WithdrawError::EmptyPool);
+    }
+    if lp_amount > total_supply {
+        return Err(WithdrawError::InsufficientLiquidity);
+    }
+    let out_a = reserve_a
+        .checked_mul(lp_amount)
+        .ok_or(WithdrawError::Overflow)?
+        .checked_div(total_supply)
+        .ok_or(WithdrawError::Overflow)?;
+    let out_b = reserve_b
+        .checked_mul(lp_amount)
+        .ok_or(WithdrawError::Overflow)?
+        .checked_div(total_supply)
+        .ok_or(WithdrawError::Overflow)?;
+    Ok((out_a, out_b))
+}
+
 /// End-to-end LP share mint/burn flow through the pool (issue #1600).
 ///
 /// Exercises the deposit -> mint and withdraw -> burn paths against the
